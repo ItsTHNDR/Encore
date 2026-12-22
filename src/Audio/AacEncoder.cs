@@ -2,7 +2,7 @@ using Encore.Interop;
 
 namespace Encore.Audio;
 
-/// <summary>Windows' built-in AAC encoder, 48 kHz stereo at 192 kbps. Takes 1024 frames at a time.</summary>
+/// <summary>Windows' built-in AAC encoder, 48 kHz stereo, normally at 192 kbps. Takes 1024 frames at a time.</summary>
 public sealed unsafe class AacEncoder : IDisposable
 {
     public const int Frame = 1024, Rate = 48000, Kbps = 192;
@@ -29,7 +29,8 @@ public sealed unsafe class AacEncoder : IDisposable
     nint mft, outSample, outBuffer;
     long time;
 
-    public AacEncoder()
+    /// <param name="kbps">96, 128, 160 or 192.</param>
+    public AacEncoder(int kbps = Kbps)
     {
         Mf.Start();
         mft = Com.Create(Clsid, Iid, "AAC encoder");
@@ -52,7 +53,7 @@ public sealed unsafe class AacEncoder : IDisposable
             Mf.Set(output, Mf.BitsPerSample, 16);
             Mf.Set(output, Mf.SamplesPerSecond, Rate);
             Mf.Set(output, Mf.Channels, 2);
-            Mf.Set(output, Mf.BytesPerSecond, Kbps * 1000 / 8);
+            Mf.Set(output, Mf.BytesPerSecond, (uint)(kbps * 1000 / 8));
             Mf.Set(output, Mf.AacPayload, 0);   // bare frames, as MP4 wants them
             Com.Check(((delegate* unmanaged<nint, uint, nint, uint, int>)Com.Vt(mft)[16])(mft, 0, output, 0), "AAC output");
 

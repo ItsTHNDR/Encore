@@ -1,0 +1,291 @@
+using System.Runtime.InteropServices;
+using System.Text.Json;
+using Encore.App;
+using Encore.Core;
+using Encore.Engine;
+
+namespace Encore.UI;
+
+public enum Page { Home, Clips, Keys, Settings }
+
+/// <summary>
+/// The window. It's a process of its own next to the part that records, so closing it (or it going wrong) never
+/// touches Instant Replay.
+/// </summary>
+public sealed class MainWindow : Form
+{
+    [DllImport("user32.dll")] static extern bool AllowSetForegroundWindow(int pid);
+
+    /// <summary>What's remembered from last time.</summary>
+    sealed class Memory
+    {
+        public int X { get; set; }
+        public int Y { get; set; }
+        public int Width { get; set; }
+        public int Height { get; set; }
+        public bool Maximized { get; set; }
+        public double Loudness { get; set; } = 1;
+    }
+
+    /// <summary>Comes up behind whatever is being used (for tests).</summary>
+    public bool Quietly { get; init; }
+    protected override bool ShowWithoutActivation => Quietly;
+
+    static string MemoryFile => Path.Combine(Paths.Data, "window.json");
+
+    public Link Link { get; }
+    public ClipStore Store { get; }
+    readonly Sidebar side;
+    readonly Dictionary<Page, Canvas> pages;
+    readonly Memory memory;
+    Canvas shown;
+    public Page Current { get; private set; }
+    /// <summary>The page that's in front.</summary>
+    public Canvas Front => shown;
+    public bool InClip => shown is EditorPage;
+    /// <summary>How loud clips play in here.</summary>
+    public double Loudness { get => memory.Loudness; set => memory.Loudness = value; }
+
+    /// <summary>Opens the window, or brings up the one that's already open.</summary>
+    public static int Run()
+    {
+        Log.Role("window");
+        using var only = new Mutex(false, Ipc.Name("Window"));
+        using var show = new EventWaitHandle(false, EventResetMode.AutoReset, Ipc.Name("ShowWindow"));
+        if (!Ipc.Take(only, 0)) { AllowSetForegroundWindow(-1); show.Set(); return 0; }
+        Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
+        Application.ThreadException += (_, e) => Log.Error("Window", e.Exception);
+        AppDomain.CurrentDomain.UnhandledException += (_, e) => Log.Write($"Window crash: {e.ExceptionObject}");
+        ApplicationConfiguration.Initialize();
+        Theme.Apply(Themes.ByName(AppSettings.Load().Theme));
+        using var w = new MainWindow();
+        _ = w.Handle;
+        var wait = ThreadPool.RegisterWaitForSingleObject(show, (_, _) => { try { w.BeginInvoke(w.ComeUp); } catch (InvalidOperationException) { } }, null, -1, false);
+        w.Shown += async (_, _) => { w.ComeUp(); await w.Link.Start(); };
+        Application.Run(w);
+        wait.Unregister(null);
+        return 0;
+    }
+
+    public MainWindow()
+    {
+        Text = "Encore";
+        Icon = Logo.Icon();
+        BackColor = Theme.Window;
+        AutoScaleMode = AutoScaleMode.None;
+        StartPosition = FormStartPosition.Manual;
+        KeyPreview = true;
+        memory = Remember();
+        Link = new Link();
+        Store = new ClipStore(this, Link.Settings);
+        side = new Sidebar(this);
+        pages = new() { [Page.Home] = new HomePage(this, Store), [Page.Clips] = new ClipsPage(this, Store), [Page.Keys] = new KeysPage(this), [Page.Settings] = new SettingsPage(this) };
+        foreach (var p in pages.Values) { p.Visible = false; Controls.Add(p); }
+        Controls.Add(side);
+        shown = pages[Page.Home];
+        Link.Changed += Fresh;
+        Link.SettingsChanged += SettingsChanged;
+        Store.Changed += () => shown.Invalidate();
+        Go(Page.Home);
+    }
+
+    static Memory Remember()
+    {
+        try { return JsonSerializer.Deserialize<Memory>(File.ReadAllText(MemoryFile)) ?? new(); }
+        catch (Exception e) when (e is IOException or JsonException or UnauthorizedAccessException) { return new(); }
+    }
+
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        base.OnHandleCreated(e);
+        Theme.TitleBar(Handle);
+        MinimumSize = new Size(this.S(980), this.S(660));
+        if (placed) return;
+        placed = true;
+        var last = new Rectangle(memory.X, memory.Y, memory.Width, memory.Height);
+        if (memory.Width > 0 && Screen.AllScreens.Any(s => { var i = Rectangle.Intersect(s.WorkingArea, last); return i.Width > 200 && i.Height > 150; })) Bounds = last;
+        else
+        {
+            var area = Screen.PrimaryScreen!.WorkingArea;
+            Size = new Size(Math.Min(this.S(1200), area.Width - 40), Math.Min(this.S(800), area.Height - 40));
+            Location = new Point(area.X + (area.Width - Width) / 2, area.Y + (area.Height - Height) / 2);
+        }
+        if (memory.Maximized) WindowState = FormWindowState.Maximized;
+    }
+    bool placed;
+
+    protected override void OnLayout(LayoutEventArgs e)
+    {
+        base.OnLayout(e);
+        if (side == null || shown == null) return;   // still being built
+        int w = this.S(212);
+        side.Bounds = new Rectangle(0, 0, w, ClientSize.Height);
+        shown.Bounds = new Rectangle(w, 0, Math.Max(0, ClientSize.Width - w), ClientSize.Height);
+    }
+
+    protected override void OnDpiChanged(DpiChangedEventArgs e) { base.OnDpiChanged(e); MinimumSize = new Size(this.S(980), this.S(660)); PerformLayout(); Invalidate(true); }
+
+    public void Go(Page p)
+    {
+        if (shown is EditorPage { Leaving: false } e) { e.LeaveFor(() => { Current = p; Back(); }); return; }
+        Current = p;
+        Show(pages[p]);
+        if (p is Page.Clips or Page.Home) Store.Use(Link.Settings);
+        if (p == Page.Settings) ((SettingsPage)pages[p]).Look();
+    }
+
+    /// <summary>Opens a clip to watch, trim and save, or a screenshot.</summary>
+    public void Open(Clip c) => Show(new EditorPage(this, Store, c));
+
+    /// <summary>From a clip back to the page it was opened on.</summary>
+    public ClipCanvas Back()
+    {
+        if (shown is EditorPage e) e.Leaving = true;
+        Go(Current);
+        return shown as ClipCanvas ?? (ClipCanvas)pages[Page.Clips];
+    }
+
+    /// <summary>The open clip has a new name.</summary>
+    public void Reopen(string path)
+    {
+        var was = Store.Clips.FirstOrDefault(c => c.Path.Equals(path, StringComparison.OrdinalIgnoreCase));
+        if (was != null) Open(was); else Back();
+    }
+
+    void Show(Canvas next)
+    {
+        if (next == shown && next.Visible) return;
+        var old = shown;
+        shown = next;
+        SuspendLayout();
+        if (!Controls.Contains(next)) Controls.Add(next);
+        next.Bounds = new Rectangle(side.Width, 0, Math.Max(0, ClientSize.Width - side.Width), ClientSize.Height);
+        next.Visible = true;
+        next.BringToFront();
+        if (old != next) { old.Visible = false; if (old is EditorPage) { Controls.Remove(old); old.Dispose(); } }
+        ResumeLayout();
+        next.Focus();
+        side.Invalidate();
+        Pace();
+    }
+
+    public void Toast(string text) => shown.Say(text);
+
+    // ---- what the running part says ----
+
+    void Fresh()
+    {
+        if (WindowState == FormWindowState.Minimized) return;
+        side.Fresh();
+        if (shown is HomePage h) h.Fresh();
+        else if (shown is KeysPage || shown is SettingsPage { Listening: true }) shown.Invalidate();
+    }
+
+    void SettingsChanged()
+    {
+        if (!Theme.Current.Name.Equals(Themes.ByName(Link.Settings.Theme).Name, StringComparison.Ordinal))
+        {
+            Theme.Apply(Themes.ByName(Link.Settings.Theme));
+            BackColor = Theme.Window;
+            Theme.TitleBar(Handle);
+        }
+        Store.Use(Link.Settings);
+        Invalidate(true);
+        foreach (Control c in Controls) c.Invalidate();
+    }
+
+    /// <summary>Asks often while levels and timers are on screen, rarely otherwise.</summary>
+    void Pace() => Link.Every = WindowState == FormWindowState.Minimized ? 2000 : shown is HomePage or SettingsPage ? ContainsFocus || ActiveForm == this ? 100 : 250 : 500;
+
+    protected override void OnActivated(EventArgs e) { base.OnActivated(e); Pace(); shown?.Invalidate(); }
+    protected override void OnDeactivate(EventArgs e) { base.OnDeactivate(e); Pace(); }
+    protected override void OnResize(EventArgs e) { base.OnResize(e); if (Link != null) Pace(); }
+
+    void ComeUp()
+    {
+        if (WindowState == FormWindowState.Minimized) WindowState = memory.Maximized ? FormWindowState.Maximized : FormWindowState.Normal;
+        Show();
+        Activate();
+        Interop.Win32.SetForegroundWindow(Handle);
+    }
+
+    protected override void OnFormClosing(FormClosingEventArgs e)
+    {
+        if (shown is EditorPage { Busy: true } && e.CloseReason == CloseReason.UserClosing) { e.Cancel = true; Toast("Still saving, one moment"); return; }
+        base.OnFormClosing(e);
+        var b = WindowState == FormWindowState.Normal ? Bounds : RestoreBounds;
+        (memory.X, memory.Y, memory.Width, memory.Height, memory.Maximized) = (b.X, b.Y, b.Width, b.Height, WindowState == FormWindowState.Maximized);
+        try { Directory.CreateDirectory(Paths.Data); File.WriteAllText(MemoryFile, JsonSerializer.Serialize(memory)); }
+        catch (Exception x) when (x is IOException or UnauthorizedAccessException) { Log.Error("Remembering the window", x); }
+        Hide();
+        if (shown is EditorPage) shown.Dispose();
+        Store.Dispose();
+        Link.Dispose();
+    }
+}
+
+/// <summary>The strip on the left: logo, pages, and how the recording is doing.</summary>
+sealed class Sidebar(MainWindow window) : Canvas
+{
+    static readonly (Page Page, string Name, string Glyph)[] Items =
+        [(Page.Home, "Home", Glyphs.Home), (Page.Clips, "Clips", Glyphs.Clips), (Page.Keys, "Keybinds", Glyphs.Keyboard), (Page.Settings, "Settings", Glyphs.Settings)];
+
+    protected override Color Back => Theme.Side;
+    string had = "";
+
+    /// <summary>Draws again if what it says isn't true anymore.</summary>
+    public void Fresh()
+    {
+        var s = window.Link.Status;
+        var now = $"{window.Link.Alive} {s.Problem} {s.ReplayOn} {(int)Math.Round(s.ReplaySeconds)} {s.Recording} {s.Paused} {(int)Math.Round(s.RecordedSeconds)}";
+        if (now == had) return;
+        had = now;
+        Invalidate();
+    }
+
+    protected override void Draw(Graphics g)
+    {
+        var s = window.Link.Status;
+        bool alive = window.Link.Alive;
+        Logo.Draw(g, new RectangleF(S(20), S(20), S(32), S(32)), !alive ? Logo.Look.Off : s.Recording ? s.Paused ? Logo.Look.Paused : Logo.Look.Recording : s.ReplayOn ? Logo.Look.Normal : Logo.Look.Off);
+        Write(g, "Encore", Theme.Brand, Theme.TextMain, new Rectangle(S(62), S(20), Width - S(66), S(32)));
+
+        int y = S(76), pad = S(12), w = Width - pad * 2;
+        foreach (var (page, name, glyph) in Items)
+        {
+            var id = "nav:" + name;
+            var r = new Rectangle(pad, y, w, S(42));
+            bool on = window.Current == page;
+            float a = Ease(id, on), h = Ease(id + "~", Hot(id));
+            var bg = Theme.Mix(Theme.Side, Theme.TextMain, 0.05f * h + 0.08f * a - 0.03f * h * a);
+            Theme.Fill(g, bg, r, S(9));
+            if (a > 0) Theme.Fill(g, Color.FromArgb((int)(255 * a), Theme.Accent), new RectangleF(r.X, r.Y + (r.Height - S(18)) / 2f, S(3), S(18)), S(2));
+            var c = Theme.Mix(Theme.Mix(Theme.Text2, Theme.TextMain, h), Theme.TextMain, a);
+            Glyph(g, glyph, Theme.Mix(c, Theme.Accent, a), new Rectangle(r.X + S(14), r.Y, S(22), r.Height));
+            Write(g, name, Theme.Strong, c, new Rectangle(r.X + S(48), r.Y, r.Width - S(52), r.Height));
+            Hit(id, r, () => window.Go(page));
+            y += S(46);
+        }
+
+        // How it's doing, always in sight
+        var lines = new List<(Color Dot, string Text, string Small)>();
+        if (!alive) lines.Add((Theme.Red, "Not running", "Nothing is recorded"));
+        else
+        {
+            lines.Add(s.Problem != null ? (Theme.Warning, "Instant Replay", "Has a problem") : s.ReplayOn ? (Theme.Good, "Instant Replay", $"{RecordingEngine.Short(s.ReplaySeconds)} ready") : (Theme.Text3, "Instant Replay", "Off"));
+            if (s.Recording) lines.Add(s.Paused ? (Theme.Warning, "Recorder", $"Paused at {ClipCanvas.Length(s.RecordedSeconds)}") : (Theme.Red, "Recorder", ClipCanvas.Length(s.RecordedSeconds)));
+        }
+        int each = S(42), height = each * lines.Count + S(14);
+        var card = new Rectangle(pad, Height - pad - height, w, height);
+        Theme.Fill(g, Theme.Mix(Theme.Side, Theme.Card, 0.8f + 0.2f * Ease("state~", Hot("state"))), card, S(10));
+        int ly = card.Y + S(7);
+        foreach (var (dot, text, small) in lines)
+        {
+            using (var b = new SolidBrush(dot)) g.FillEllipse(b, card.X + S(14), ly + S(9), S(8), S(8));
+            Write(g, text, Theme.SmallStrong, Theme.TextMain, new Rectangle(card.X + S(32), ly + S(3), w - S(40), S(19)));
+            Write(g, small, Theme.Small, Theme.Text2, new Rectangle(card.X + S(32), ly + S(20), w - S(40), S(19)));
+            ly += each;
+        }
+        Hit("state", card, () => window.Go(Page.Home));
+    }
+}

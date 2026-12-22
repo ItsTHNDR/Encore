@@ -169,7 +169,7 @@ public sealed class Mp4Reader : IDisposable
             for (int i = 0, p = stts.From + 8; i < U32(b, stts.From + 4); i++, p += 8) { t.Table.Durations.List.Add(((int)U32(b, p), (int)U32(b, p + 4))); t.Table.Duration += (long)U32(b, p) * U32(b, p + 4); }
 
         long full = t.Table.Duration - t.Skip, edit = editLength * t.Timescale / Math.Max(1, movieScale);
-        if (edit > 0 && edit < full - t.Timescale / 100) t.Length = edit;
+        if (edit > 0 && Math.Abs(edit - full) > t.Timescale / 100) t.Length = edit;
         ids.Add(id);
         Tracks.Add(t);
     }

@@ -14,8 +14,9 @@ public static class Library
         ClipKind.Replay => s.ReplayFolder, ClipKind.Recording => s.RecordingFolder, _ => s.ScreenshotFolder,
     } ?? s.Folder;
 
+    /// <summary>Everywhere clips can be right now.</summary>
     public static IEnumerable<string> Roots(this AppSettings s) =>
-        Enum.GetValues<ClipKind>().Select(s.Root).Distinct(StringComparer.OrdinalIgnoreCase);
+        Enum.GetValues<ClipKind>().Select(s.Root).Append(s.Folder).Distinct(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>A free file name, like ...\Minecraft\Replay 2026-12-23 23-41-07.mp4. side: number of a monitor that isn't the main one.</summary>
     public static string NewFile(this AppSettings s, ClipKind kind, string app, DateTime when, int? side = null)

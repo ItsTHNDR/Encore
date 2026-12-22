@@ -140,7 +140,8 @@ public sealed unsafe class NvEncoder : IDisposable
     readonly Input[] inputs;
     readonly Output[] outputs;
     readonly BlockingCollection<Output> free = [], busy = [];
-    readonly Queue<Output> held = [];   // given to the encoder, but it wants more frames first (B-frames)
+    readonly Queue<Output> held = [];   // given to the encoder, but it may want more frames first
+    readonly int delay;
     readonly Thread reader;
     Input? current;
     volatile Exception? failure;
@@ -160,9 +161,11 @@ public sealed unsafe class NvEncoder : IDisposable
     public NvEncoder(Gpu gpu, EncoderConfig config, EncodedFrame onFrame, int inputCount = 4)
     {
         cfg = config; sink = onFrame;
+        // With B-frames or lookahead the encoder sits on this many frames. Asking for one of those would block for good.
         int extra = config.BFrames + config.Lookahead;
-        inputs = new Input[inputCount + extra];
-        outputs = new Output[8 + extra];
+        delay = extra == 0 ? 0 : extra + 3;
+        inputs = new Input[inputCount + delay];
+        outputs = new Output[8 + delay];
         reader = new Thread(ReadLoop) { IsBackground = true, Name = "Encoder output", Priority = ThreadPriority.AboveNormal };
         try
         {
@@ -300,7 +303,7 @@ public sealed unsafe class NvEncoder : IDisposable
         held.Enqueue(o);
         if (st == 17) return true;   // needs more frames before it can finish this one
         if (st != 0) throw new NativeError(st, "Video encoder: encode");
-        while (held.TryDequeue(out var r)) busy.Add(r);
+        while (held.Count > delay) busy.Add(held.Dequeue());
         return true;
     }
 

@@ -14,6 +14,7 @@ static class Program
         {
             case "--guard": return args.Length > 1 && int.TryParse(args[1], out var pid) ? Guard.Run(pid) : 1;
             case "--engine" or "--startup": return Host.Run(args);
+            case "--ui": return UI.MainWindow.Run();
             case "--quit":
                 using (var c = new Ipc.Client()) c.Send(new() { Do = "quit" }).Wait(5000);
                 for (int i = 0; i < 200 && Ipc.EngineRuns(); i++) Thread.Sleep(100);   // a recording may still be finishing
@@ -27,8 +28,8 @@ static class Program
 #endif
         }
 
-        // Opened by hand: make sure it's running
+        // Opened by hand: make sure it's running, then show the window
         if (!Ipc.EngineRuns()) Process.Start(new ProcessStartInfo(Environment.ProcessPath!, ["--engine"]) { UseShellExecute = false })?.Dispose();
-        return 0;
+        return UI.MainWindow.Run();
     }
 }

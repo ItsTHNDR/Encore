@@ -343,38 +343,22 @@ public sealed unsafe class AudioEngine : IDisposable
                 loud = Vector256.Max(loud, Vector256.Abs(v));
                 v.Store(d2 + i);
             }
-            Pcm(d2, pcm, Frame * 2);
+            Sound.Pcm(d2, pcm, Frame * 2);
             Levels[t] = Math.Max(Max(loud), Levels[t] * 0.85f);
             Push(t, frame, pcm);
         }
         if (Levels[Game] > 0.001f || Levels[Discord] > 0.001f || Levels[Mic] > 0.03f) Interlocked.Exchange(ref heard, Clock.Now);
 
-        // Everything at once can get louder than a file can hold: turn it down for that moment instead of crackling
         var most = Vector256<float>.Zero;
         for (int i = 0; i < Frame * 2; i += 8) most = Vector256.Max(most, Vector256.Abs(Vector256.Load(mix + i)));
         float top = Max(most);
         Levels[All] = Math.Max(top, Levels[All] * 0.85f);
-        float goal = top > 0.98f ? 0.98f / top : 1, start = Math.Min(limiter, 1);
-        if (goal > start) goal = Math.Min(goal, start + 0.02f);   // back up slowly
-        for (int i = 0; i < Frame; i++)
-        {
-            if (start == 1 && goal == 1) break;
-            float g = i < 128 ? start + (goal - start) * i / 128 : goal;
-            mix[i * 2] *= g; mix[i * 2 + 1] *= g;
-        }
-        Pcm(mix, pcm, Frame * 2);
-        limiter = goal;
+        Sound.Limit(mix, Frame, top, ref limiter);
+        Sound.Pcm(mix, pcm, Frame * 2);
         Push(All, frame, pcm);
     }
 
     static float Max(Vector256<float> v) { float m = 0; for (int i = 0; i < 8; i++) m = Math.Max(m, v[i]); return m; }
-
-    static void Pcm(float* s, short* d, int n)
-    {
-        var k = Vector256.Create(32767f);
-        for (int i = 0; i < n; i += 16)
-            Vector256.NarrowWithSaturation(Vector256.ConvertToInt32(Vector256.Load(s + i) * k), Vector256.ConvertToInt32(Vector256.Load(s + i + 8) * k)).Store(d + i);
-    }
 
     void Push(int track, long frame, short* pcm)
     {

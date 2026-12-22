@@ -335,6 +335,9 @@ public sealed class RecordingEngine : IDisposable
         _ => e.Message,
     };
 
+    /// <summary>A length the way people say it: 5 minutes, 30 seconds.</summary>
+    public static string Say(double minutes) => minutes < 1 ? $"{Math.Round(minutes * 60)} seconds" : minutes == 1 ? "1 minute" : $"{minutes:0.#} minutes";
+
     public static string Short(double seconds)
     {
         int s = (int)Math.Round(seconds);

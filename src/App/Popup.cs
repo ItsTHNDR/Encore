@@ -91,16 +91,16 @@ public sealed unsafe class Popup : NativeWindow, IDisposable
     {
         var (glyph, color) = n.Kind switch
         {
-            NoticeKind.ReplaySaved or NoticeKind.Saving => (Icon2.Replay, Theme.Accent),
-            NoticeKind.RecordingStarted or NoticeKind.RecordingResumed => (Icon2.Record, Theme.Red),
-            NoticeKind.RecordingPaused => (Icon2.Pause, Theme.Warning),
-            NoticeKind.RecordingSaved => (Icon2.Check, Theme.Good),
-            NoticeKind.Screenshot => (Icon2.Camera, Theme.Accent),
-            NoticeKind.MicMuted => (Icon2.MicOff, Theme.Red),
-            NoticeKind.MicOn => (Icon2.Mic, Theme.Good),
-            NoticeKind.ReplayOn => (Icon2.Replay, Theme.Accent),
-            NoticeKind.ReplayOff => (Icon2.Replay, Theme.Text3),
-            _ => (Icon2.Warning, Theme.Warning),
+            NoticeKind.ReplaySaved or NoticeKind.Saving => (Glyphs.Replay, Theme.Accent),
+            NoticeKind.RecordingStarted or NoticeKind.RecordingResumed => (Glyphs.Record, Theme.Red),
+            NoticeKind.RecordingPaused => (Glyphs.Pause, Theme.Warning),
+            NoticeKind.RecordingSaved => (Glyphs.Check, Theme.Good),
+            NoticeKind.Screenshot => (Glyphs.Camera, Theme.Accent),
+            NoticeKind.MicMuted => (Glyphs.MicOff, Theme.Red),
+            NoticeKind.MicOn => (Glyphs.Mic, Theme.Good),
+            NoticeKind.ReplayOn => (Glyphs.Replay, Theme.Accent),
+            NoticeKind.ReplayOff => (Glyphs.Replay, Theme.Text3),
+            _ => (Glyphs.Warning, Theme.Warning),
         };
         using var title = new Font(Theme.Strong.FontFamily, 14.5f * k, FontStyle.Bold, GraphicsUnit.Pixel);
         using var body = new Font(Theme.Small.FontFamily, 12.5f * k, FontStyle.Regular, GraphicsUnit.Pixel);

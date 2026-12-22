@@ -1,0 +1,197 @@
+using System.Diagnostics;
+using System.Drawing.Drawing2D;
+using System.Runtime.InteropServices;
+using Encore.Core;
+using Encore.Engine;
+
+namespace Encore.UI;
+
+/// <summary>A page that shows clips: draws their cards and knows what can be done with one.</summary>
+public abstract class ClipCanvas(MainWindow window, ClipStore store) : Canvas
+{
+    protected readonly MainWindow Window = window;
+    protected readonly ClipStore Store = store;
+
+    /// <summary>The page already says which day each clip is from.</summary>
+    protected virtual bool ByDay => false;
+
+    /// <summary>Height of a card this wide.</summary>
+    protected int CardHeight(int width) => width * 9 / 16 + S(62);
+
+    public static string Bytes(long bytes) => bytes switch
+    {
+        < 1_000_000 => $"{Math.Max(1, bytes / 1000)} KB",
+        < 100_000_000 => $"{bytes / 1e6:0.0} MB",
+        < 1_000_000_000 => $"{bytes / 1e6:0} MB",
+        _ => $"{bytes / 1e9:0.0} GB",
+    };
+
+    public static string Length(double s) { int n = (int)Math.Round(s); return n < 3600 ? $"{n / 60}:{n % 60:00}" : $"{n / 3600}:{n / 60 % 60:00}:{n % 60:00}"; }
+
+    public static string Day(DateTime t) => t.Date == DateTime.Today ? "Today" : t.Date == DateTime.Today.AddDays(-1) ? "Yesterday" : t.Date > DateTime.Today.AddDays(-7) ? t.ToString("dddd") : t.Year == DateTime.Today.Year ? t.ToString("MMMM d") : t.ToString("MMMM d, yyyy");
+
+    protected static string TitleOf(Clip c) => c.Unnamed && c.App != "" ? c.App + (c.Edited ? " (edited)" : "") : c.Name;
+    public static string KindName(ClipKind k) => k switch { ClipKind.Replay => "Replay", ClipKind.Recording => "Recording", _ => "Screenshot" };
+    static string KindGlyph(ClipKind k) => k switch { ClipKind.Replay => Glyphs.Replay, ClipKind.Recording => Glyphs.Video, _ => Glyphs.Camera };
+
+    protected void ClipCard(Graphics g, Rectangle r, Clip c)
+    {
+        string id = "clip:" + c.Path;
+        float h = Ease(id + "~", Hot(id) || Hot(id + ":folder") || Hot(id + ":more"));
+        Theme.Fill(g, Theme.Mix(Theme.Card, Theme.CardHover, h), r, S(12));
+        var p = new Rectangle(r.X, r.Y, r.Width, r.Width * 9 / 16);
+
+        // The picture, with the card's round corners on top
+        using (var shape = new GraphicsPath())
+        {
+            float d = S(24);
+            shape.AddArc(p.X, p.Y, d, d, 180, 90); shape.AddArc(p.Right - d, p.Y, d, d, 270, 90);
+            shape.AddLine(p.Right, p.Bottom, p.X, p.Bottom); shape.CloseFigure();
+            if (Store.Thumb(c) is { } t) g.DrawImageUnscaled(Cut(t, p.Size), p.Location);
+            else
+            {
+                using (var b = new SolidBrush(Theme.Mix(Theme.Card, Color.Black, 0.35f))) g.FillPath(b, shape);
+                Glyph(g, c.Broken ? Glyphs.Warning : KindGlyph(c.Kind), Theme.Text3, p, Theme.IconsBig);
+            }
+            if (h > 0) { using var veil = new SolidBrush(Color.FromArgb((int)(70 * h), 0, 0, 0)); g.FillPath(veil, shape); }
+        }
+        if (h > 0 && !c.Broken)
+        {
+            int n = S(46);
+            var o = new RectangleF(p.X + (p.Width - n) / 2f, p.Y + (p.Height - n) / 2f, n, n);
+            using (var b = new SolidBrush(Color.FromArgb((int)(210 * h), Theme.AccentButton))) g.FillEllipse(b, o);
+            if (h > 0.5f) Glyph(g, c.Picture ? Glyphs.Open : Glyphs.Play, Color.White, Rectangle.Round(o));
+        }
+        var tag = new Rectangle(p.X + S(8), p.Y + S(8), S(26), S(26));
+        Theme.Fill(g, Color.FromArgb(170, 0, 0, 0), tag, S(7));
+        Glyph(g, KindGlyph(c.Kind), Color.White, tag, Theme.IconsSmall);
+        if (c.Info is { } info && info.Seconds > 0)
+        {
+            var text = Length(info.Seconds);
+            int w = WidthOf(text, Theme.SmallStrong) + S(14);
+            var badge = new Rectangle(p.Right - w - S(8), p.Bottom - S(30), w, S(22));
+            Theme.Fill(g, Color.FromArgb(180, 0, 0, 0), badge, S(6));
+            Write(g, text, Theme.SmallStrong, Color.White, badge, Theme.Center);
+        }
+
+        int x = r.X + S(14), y = p.Bottom + S(10), buttons = S(76);
+        Write(g, TitleOf(c), Theme.Strong, Theme.TextMain, new Rectangle(x, y, r.Width - S(20) - buttons, S(22)));
+        // The day only where the page doesn't say it, and the size only if there's room
+        var when = $"{(ByDay || c.When.Date == DateTime.Today ? "" : Day(c.When) + ", ")}{c.When:h:mm tt}";
+        var full = $"{when} \u00b7 {Bytes(c.Size)}";
+        int room = r.Width - S(20) - buttons;
+        Write(g, WidthOf(full, Theme.Small) <= room ? full : when, Theme.Small, Theme.Text2, new Rectangle(x, y + S(21), room, S(20)));
+
+        Hit(id, r, () => Window.Open(c), menu: at => More(c, at));
+        Button(g, id + ":folder", new Rectangle(r.Right - S(76), y + S(4), S(34), S(34)), "", () => Reveal(c.Path), Look.Quiet, Glyphs.Folder, tip: "Open where it's saved");
+        Button(g, id + ":more", new Rectangle(r.Right - S(42), y + S(4), S(34), S(34)), "", () => More(c, new Point(r.Right - S(42), y + S(40))), Look.Quiet, Glyphs.More);
+    }
+
+    static readonly Dictionary<Bitmap, Bitmap> cuts = [];
+
+    /// <summary>A clip's picture in the size it's shown at, with the card's round corners. Kept, so scrolling and hovering stay smooth.</summary>
+    Bitmap Cut(Bitmap t, Size size)
+    {
+        if (cuts.TryGetValue(t, out var had) && had.Size == size) return had;
+        if (cuts.Count > 200) { foreach (var old in cuts.Values) old.Dispose(); cuts.Clear(); }
+        had?.Dispose();
+        var r = new Bitmap(size.Width, size.Height, System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
+        using var g = Graphics.FromImage(r);
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+        g.InterpolationMode = InterpolationMode.HighQualityBilinear;
+        using var b = new TextureBrush(t, WrapMode.Clamp);
+        b.ScaleTransform((float)size.Width / t.Width, (float)size.Height / t.Height);
+        using var shape = new GraphicsPath();
+        float d = S(24);
+        shape.AddArc(0, 0, d, d, 180, 90); shape.AddArc(size.Width - d, 0, d, d, 270, 90);
+        shape.AddLine(size.Width, size.Height, 0, size.Height); shape.CloseFigure();
+        g.FillPath(b, shape);
+        return cuts[t] = r;
+    }
+
+    void More(Clip c, Point at) => OpenMenu(
+    [
+        (c.Picture ? "Open" : "Play and edit", false, () => Window.Open(c)),
+        ("Open in the default app", false, () => Start(c.Path)),
+        ("Show in folder", false, () => Reveal(c.Path)),
+        ("-", false, () => { }),
+        ("Copy", false, () => CopyFile(c)),
+        ("Rename", false, () => Rename(c)),
+        ("Delete", false, () => Delete(c)),
+    ], at);
+
+    // ---- what can be done with a clip ----
+
+    public static void Start(string path)
+    {
+        try { Process.Start(new ProcessStartInfo(path) { UseShellExecute = true })?.Dispose(); }
+        catch (Exception e) when (e is System.ComponentModel.Win32Exception or FileNotFoundException) { Log.Error("Opening the file", e); }
+    }
+
+    /// <summary>Opens the folder with this file selected.</summary>
+    public static void Reveal(string path)
+    {
+        try { Process.Start("explorer.exe", File.Exists(path) ? $"/select,\"{path}\"" : $"\"{Path.GetDirectoryName(path)}\"")?.Dispose(); }
+        catch (System.ComponentModel.Win32Exception e) { Log.Error("Opening the folder", e); }
+    }
+
+    /// <summary>Puts the file on the clipboard, ready to paste into Discord. Screenshots also go as a picture.</summary>
+    protected void CopyFile(Clip c)
+    {
+        try
+        {
+            var d = new DataObject();
+            d.SetFileDropList([c.Path]);
+            if (c.Picture) { using var full = Image.FromFile(c.Path); d.SetImage(new Bitmap(full)); }
+            Clipboard.SetDataObject(d, true);
+            Window.Toast("Copied. Paste it wherever you want.");
+        }
+        catch (Exception e) when (e is ExternalException or IOException or OutOfMemoryException) { Log.Error("Copying", e); Window.Toast("Couldn't copy that"); }
+    }
+
+    protected void Rename(Clip c, Action<string>? after = null) => AskText("Rename", c.Name, "Rename", n =>
+    {
+        foreach (var bad in Path.GetInvalidFileNameChars()) n = n.Replace(bad, ' ');
+        n = n.Trim(' ', '.');
+        if (n == "" || n == c.Name) return;
+        try
+        {
+            var to = Library.Free(Path.GetDirectoryName(c.Path)!, n, Path.GetExtension(c.Path));
+            File.Move(c.Path, to);
+            Store.Renamed(c, to);
+            after?.Invoke(to);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { Window.Toast("Couldn't rename it. Is it open somewhere?"); }
+    });
+
+    protected void Delete(Clip c, Action? after = null) => Ask($"Delete this {KindName(c.Kind).ToLowerInvariant()}?", "It goes to the Recycle Bin, so you can still get it back.",
+        ("Cancel", Look.Normal, null), ("Delete", Look.Red, () =>
+        {
+            after?.Invoke();
+            if (!Trash(c.Path)) Window.Toast("Couldn't delete it. Is it open somewhere?");
+            Store.Scan();
+        }));
+
+    /// <summary>An edit was saved. Says so, with what people usually want next.</summary>
+    public void Saved(string path, string? note)
+    {
+        long size = 0;
+        try { size = new FileInfo(path).Length; } catch (IOException) { }
+        Ask("Saved", note ?? $"{Path.GetFileName(path)}, {Bytes(size)}",
+            ("Show in folder", Look.Normal, () => Reveal(path)), ("Copy", Look.Normal, () => CopyFile(new Clip { Path = path, App = "", Kind = path.EndsWith(".png", StringComparison.OrdinalIgnoreCase) ? ClipKind.Screenshot : ClipKind.Recording })), ("Done", Look.Primary, null));
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct FileOp { public nint Window; public uint Do; public string From; public string? To; public ushort Flags; public int Aborted; public nint Map; public string? Title; }
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)] static extern int SHFileOperationW(ref FileOp op);
+
+    /// <summary>Moves a file to the Recycle Bin. Never deletes for good: a drive without one says no.</summary>
+    public static bool Trash(string path)
+    {
+        var op = new FileOp { Do = 3, From = path + "\0\0", Flags = 0x40 | 0x10 | 0x400 | 0x4 | 0x4000 };   // undoable, no questions, no windows, but refuse if it can't be undone
+        int r = SHFileOperationW(ref op);
+        if (r != 0 || op.Aborted != 0) Log.Write($"Recycle Bin said no ({r:X}) to {path}");
+        return !File.Exists(path);
+    }
+}

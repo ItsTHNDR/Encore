@@ -68,7 +68,7 @@ public sealed unsafe class Gpu : IDisposable
             var levels = stackalloc int[] { 0xb100, 0xb000 };
             int got;
             nint dev = 0, ctx = 0;
-            Com.Check(D3D11CreateDevice(pick, 0, 0, 0x20 | 0x800, levels, 2, 7, &dev, &got, &ctx), "D3D11CreateDevice");   // BGRA + video
+            Com.Check(D3D11CreateDevice(pick, 0, 0, 0x20 | 0x800 | 0x8, levels, 2, 7, &dev, &got, &ctx), "D3D11CreateDevice");   // BGRA, video, and no driver thread of its own: that one spins and eats a third of a core
             Device = dev; Context = ctx;
         }
         finally { Com.Release(ref pick); Com.Release(ref factory); }
@@ -120,6 +120,19 @@ public sealed unsafe class Gpu : IDisposable
         Mapped m;
         Com.Check(((delegate* unmanaged<nint, nint, uint, uint, uint, Mapped*, int>)Com.Vt(Context)[14])(Context, texture, 0, 1, 0, &m), "Map");
         return m;
+    }
+
+    /// <summary>Same, but sleeps until the card is done. A plain Map spins the whole time, which costs a third of a core at 60 a second.</summary>
+    public Mapped Map(nint texture, Timer100ns timer)
+    {
+        Flush();
+        for (int i = 0; ; i++)
+        {
+            Mapped m;
+            int hr = ((delegate* unmanaged<nint, nint, uint, uint, uint, Mapped*, int>)Com.Vt(Context)[14])(Context, texture, 0, 1, i < 400 ? 0x100000u : 0, &m);
+            if (hr != unchecked((int)0x887A000A)) { Com.Check(hr, "Map"); return m; }   // anything but "still drawing"
+            timer.Wait(5000);
+        }
     }
 
     public void Unmap(nint texture) => ((delegate* unmanaged<nint, nint, uint, void>)Com.Vt(Context)[15])(Context, texture, 0);

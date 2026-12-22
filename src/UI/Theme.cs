@@ -48,9 +48,18 @@ public static class Theme
 
     static readonly string Display = Pick("Segoe UI Variable Display", "Segoe UI"), Reading = Pick("Segoe UI Variable Text", "Segoe UI"), IconFont = Pick("Segoe Fluent Icons", "Segoe MDL2 Assets");
 
-    public static readonly Font Title = new(Display, 19f, FontStyle.Bold), Big = new(Display, 24f, FontStyle.Bold), Heading = new(Display, 12.5f, FontStyle.Bold);
+    public static readonly Font Title = new(Display, 19f, FontStyle.Bold), Big = new(Display, 24f, FontStyle.Bold), Heading = new(Display, 12.5f, FontStyle.Bold), Brand = new(Display, 14.5f, FontStyle.Bold);
     public static readonly Font Strong = new(Reading, 10f, FontStyle.Bold), Body = new(Reading, 10f), Small = new(Reading, 9f), SmallStrong = new(Reading, 9f, FontStyle.Bold), Tiny = new(Reading, 8f, FontStyle.Bold);
     public static readonly Font Icons = new(IconFont, 12f), IconsBig = new(IconFont, 17f), IconsSmall = new(IconFont, 9f);
+
+    static readonly Dictionary<(Font, int), Font> sized = [];
+    /// <summary>The same font for a monitor that shows everything k times as big.</summary>
+    public static Font At(Font f, float k)
+    {
+        int px = Math.Max(1, (int)Math.Round(f.SizeInPoints * 96 / 72 * k * 4));   // quarter pixels
+        if (!sized.TryGetValue((f, px), out var r)) sized[(f, px)] = r = new Font(f.FontFamily, px / 4f, f.Style, GraphicsUnit.Pixel);
+        return r;
+    }
 
     static string Pick(params string[] names)
     {
@@ -124,7 +133,7 @@ public static class Theme
 }
 
 /// <summary>Icons from Windows' own icon font.</summary>
-public static class Icon2
+public static class Glyphs
 {
     public const string Home = "\uE80F", Clips = "\uE8B2", Keyboard = "\uE765", Settings = "\uE713", Replay = "\uE777", Record = "\uE7C8", Stop = "\uE71A", Pause = "\uE769", Play = "\uE768",
         Camera = "\uE722", Mic = "\uE720", MicOff = "\uF781", Folder = "\uE838", Delete = "\uE74D", Cut = "\uE8C6", Edit = "\uE70F", Back = "\uE72B", Close = "\uE8BB", Check = "\uE73E", Warning = "\uE7BA",

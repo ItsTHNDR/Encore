@@ -41,6 +41,8 @@ public sealed class AppSettings
     public string? ReplayFolder { get; set; }
     public string? RecordingFolder { get; set; }
     public string? ScreenshotFolder { get; set; }
+    /// <summary>Where clips went before the folder was changed. They still show up in the clips tab.</summary>
+    public List<string> OldFolders { get; set; } = [];
 
     public Dictionary<string, string> Keys { get; set; } = [];
 
@@ -83,9 +85,11 @@ public sealed class AppSettings
     {
         ReplayMinutes = double.IsFinite(ReplayMinutes) ? Math.Clamp(ReplayMinutes, 0.25, MaxMinutes) : 5;
         MicVolume = double.IsFinite(MicVolume) ? Math.Clamp(MicVolume, 0, 4) : 1;
-        Main ??= new(); Others ??= new(); Keys ??= [];
+        Main ??= new(); Others ??= new(); Keys ??= []; OldFolders ??= [];
         Folder = Good(Folder) ?? DefaultFolder;
         ReplayFolder = Good(ReplayFolder); RecordingFolder = Good(RecordingFolder); ScreenshotFolder = Good(ScreenshotFolder);
+        var now = this.Roots().ToHashSet(StringComparer.OrdinalIgnoreCase);
+        OldFolders = [.. OldFolders.Select(Good).OfType<string>().Where(f => !now.Contains(f)).Distinct(StringComparer.OrdinalIgnoreCase).TakeLast(8)];
         return this;
     }
 

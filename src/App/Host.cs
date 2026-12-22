@@ -116,7 +116,7 @@ public sealed class Host : ApplicationContext
         if (text.Length > 120) text = text[..120];
         if (tray.Text != text) tray.Text = text;
         if (!menu.Visible && beats > 1) return;
-        save.Text = $"Save last {RecordingEngine.Short(settings.ReplayMinutes * 60)}";
+        save.Text = $"Save the last {RecordingEngine.Say(settings.ReplayMinutes)}";
         save.Enabled = s.ReplayOn;
         record.Text = s.Recording ? "Stop recording" : "Start recording";
         pause.Text = s.Paused ? "Resume recording" : "Pause recording";
