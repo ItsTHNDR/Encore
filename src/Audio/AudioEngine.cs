@@ -169,6 +169,10 @@ public sealed unsafe class AudioEngine : IDisposable
     }
 
     string? micId;
+#if SELFTEST
+    /// <summary>Tests can act as if everyone has been gone for a while.</summary>
+    public static volatile bool Away;
+#endif
 
     void UpdateMic()
     {
@@ -179,6 +183,9 @@ public sealed unsafe class AudioEngine : IDisposable
         // sound for a good while, let go of the mic until somebody is back. Everything else keeps running.
         const long enough = 15 * 60 * Clock.Second;
         bool rest = s.Mic && !Busy && Win32.IdleTime > enough && Clock.Now - Interlocked.Read(ref heard) > enough;
+#if SELFTEST
+        if (Away) rest = true;
+#endif
         if (rest != resting) { resting = rest; Log.Write(rest ? "Nobody's here, resting the mic" : "Mic back on"); }
         if (rest) MicProblem = null;
         else if (s.Mic)
