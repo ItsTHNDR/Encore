@@ -1,0 +1,137 @@
+using System.IO.Pipes;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using Encore.Core;
+using Encore.Engine;
+
+namespace Encore.App;
+
+/// <summary>One thing the window asks of the running Encore.</summary>
+public sealed class Ask
+{
+    public string Do { get; set; } = "";
+    public bool? On { get; set; }
+    public AppSettings? Settings { get; set; }
+}
+
+public sealed class Answer
+{
+    public string? Error { get; set; }
+    public EngineStatus? Status { get; set; }
+    public AppSettings? Settings { get; set; }
+    /// <summary>Commands whose key another program already has.</summary>
+    public string[]? Taken { get; set; }
+}
+
+/// <summary>How the running Encore, its guard and its window find each other. Only your own Windows account can connect.</summary>
+public static class Ipc
+{
+    static readonly string Suffix = Paths.Scratch ? "." + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(Paths.Data.ToLowerInvariant())))[..8] : "";
+    /// <summary>Names of shared Windows objects. Test copies get names of their own.</summary>
+    public static string Name(string what) => $@"Local\Encore.{what}{Suffix}";
+    static readonly string Pipe = $"Encore.{System.Diagnostics.Process.GetCurrentProcess().SessionId}{Suffix}";
+    static readonly JsonSerializerOptions Json = new() { Converters = { new JsonStringEnumConverter() }, DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull };
+
+    /// <summary>Takes a "there's only one of me" lock. The previous owner crashing counts as free.</summary>
+    public static bool Take(Mutex m, int wait)
+    {
+        try { return m.WaitOne(wait); }
+        catch (AbandonedMutexException) { return true; }
+    }
+
+    /// <summary>Is there an engine right now?</summary>
+    public static bool EngineRuns()
+    {
+        if (!Mutex.TryOpenExisting(Name("Engine"), out var m)) return false;
+        using (m)
+        {
+            if (!Take(m, 0)) return true;
+            m.ReleaseMutex();
+            return false;
+        }
+    }
+
+    /// <summary>Answers the window. One line of JSON in, one line out, as often as they like.</summary>
+    public sealed class Server : IDisposable
+    {
+        readonly Func<Ask, Answer> handle;
+        readonly Action gone;
+        readonly CancellationTokenSource stop = new();
+
+        /// <param name="gone">Called whenever someone disconnects.</param>
+        public Server(Func<Ask, Answer> handle, Action gone)
+        {
+            this.handle = handle; this.gone = gone;
+            for (int i = 0; i < 4; i++) Task.Run(Listen);
+        }
+
+        async Task Listen()
+        {
+            while (!stop.IsCancellationRequested)
+            {
+                try
+                {
+                    using var p = new NamedPipeServerStream(Pipe, PipeDirection.InOut, 16, PipeTransmissionMode.Byte, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+                    await p.WaitForConnectionAsync(stop.Token);
+                    try
+                    {
+                        using var r = new StreamReader(p, new UTF8Encoding(false), false, 4096, true);
+                        while (await r.ReadLineAsync(stop.Token) is { } line)
+                        {
+                            Answer a;
+                            try { a = handle(JsonSerializer.Deserialize<Ask>(line, Json) ?? new()); }
+                            catch (Exception e) { Log.Error("Answering the window", e); a = new() { Error = e.Message }; }
+                            await p.WriteAsync(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(a, Json) + "\n"), stop.Token);
+                        }
+                    }
+                    finally { gone(); }
+                }
+                catch (OperationCanceledException) { return; }
+                catch (IOException) { }   // it closed
+                catch (Exception e) { Log.Error("Pipe", e); await Task.Delay(1000); }
+            }
+        }
+
+        public void Dispose() => stop.Cancel();
+    }
+
+    /// <summary>The window's side. Connects when needed, and again if the engine was restarted.</summary>
+    public sealed class Client : IDisposable
+    {
+        readonly SemaphoreSlim one = new(1);
+        NamedPipeClientStream? pipe;
+        StreamReader? reader;
+
+        /// <summary>Null when there's no engine to answer.</summary>
+        public async Task<Answer?> Send(Ask ask, int timeout = 3000)
+        {
+            await one.WaitAsync();
+            try
+            {
+                using var limit = new CancellationTokenSource(timeout);
+                for (int go = 0; go < 2; go++)
+                    try
+                    {
+                        if (pipe is not { IsConnected: true })
+                        {
+                            Drop();
+                            pipe = new NamedPipeClientStream(".", Pipe, PipeDirection.InOut, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+                            await pipe.ConnectAsync(Math.Min(timeout, 1500), limit.Token);
+                            reader = new StreamReader(pipe, new UTF8Encoding(false), false, 4096, true);
+                        }
+                        await pipe.WriteAsync(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(ask, Json) + "\n"), limit.Token);
+                        if (await reader!.ReadLineAsync(limit.Token) is { } line) return JsonSerializer.Deserialize<Answer>(line, Json);
+                        Drop();
+                    }
+                    catch (Exception e) when (e is IOException or TimeoutException or OperationCanceledException or UnauthorizedAccessException or JsonException or InvalidOperationException) { Drop(); if (e is not IOException) return null; }
+                return null;
+            }
+            finally { one.Release(); }
+        }
+
+        void Drop() { reader?.Dispose(); reader = null; pipe?.Dispose(); pipe = null; }
+        public void Dispose() => Drop();
+    }
+}

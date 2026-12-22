@@ -1,0 +1,189 @@
+using Encore.Core;
+using Encore.Interop;
+using Encore.Media;
+
+namespace Encore.Capture;
+
+public enum Quality { Low, Medium, High, Max }
+
+/// <summary>How to record one monitor. MaxHeight limits the short side (1080 = "1080p"), 0 keeps the monitor's own size.</summary>
+public sealed record VideoSettings(int Fps = 60, Quality Quality = Quality.High, int MaxHeight = 0, bool Hevc = false, bool Cursor = true)
+{
+    /// <summary>Encoder setup for a picture this big. Quiet scenes stay small; only wild ones reach the limit.</summary>
+    public EncoderConfig For(int width, int height)
+    {
+        double scale = MaxHeight > 0 ? Math.Min(1, (double)MaxHeight / Math.Min(width, height)) : 1;
+        int w = Math.Max(160, (int)Math.Round(width * scale / 2) * 2), h = Math.Max(160, (int)Math.Round(height * scale / 2) * 2);
+        bool hevc = Hevc || w > 4096 || h > 4096;
+        var (q, kbps) = Quality switch { Quality.Low => (29, 18_000), Quality.Medium => (25, 35_000), Quality.High => (21, 60_000), _ => (17, 130_000) };
+        double load = (double)w * h * Fps / (2560.0 * 1440 * 60);
+        kbps = (int)(kbps * Math.Pow(load, 0.8) * (hevc ? 0.7 : 1));
+        return new EncoderConfig(w, h, Fps, hevc, hevc ? q + 2 : q, Math.Clamp(kbps, 4_000, hevc ? 400_000 : 240_000));
+    }
+}
+
+/// <summary>Gets every finished video frame of a monitor. Called from the encoder's own thread, one at a time.</summary>
+public interface IVideoSink
+{
+    unsafe void Video(byte* data, int size, long time, bool key, VideoFormat format);
+}
+
+/// <summary>
+/// Films one monitor at a steady frame rate for as long as it exists. Anything that goes wrong (driver reset, monitor
+/// unplugged, resolution change, sleep) ends in a fresh start a moment later, never in silence.
+/// </summary>
+public sealed unsafe class VideoPipeline : IDisposable
+{
+    readonly VideoSettings settings;
+    readonly IVideoSink sink;
+    readonly Thread thread;
+    readonly ManualResetEvent stop = new(false);
+    volatile bool wantKey;
+    long lastFrame = Clock.Now;
+
+    public string Device { get; }
+    public VideoSettings Settings => settings;
+    public VideoFormat? Format { get; private set; }
+    /// <summary>When the last frame was finished. If this gets old, the picture is stuck.</summary>
+    public long LastFrame => Interlocked.Read(ref lastFrame);
+    public long Frames { get; private set; }
+    public long Skipped { get; private set; }
+    public int Restarts { get; private set; }
+    /// <summary>What's wrong right now, for the user. Null while all is well.</summary>
+    public string? Problem { get; private set; }
+
+    public VideoPipeline(string device, VideoSettings s, IVideoSink onVideo)
+    {
+        Device = device; settings = s; sink = onVideo;
+        thread = new Thread(Run) { IsBackground = true, Name = "Video " + device.TrimStart('\\', '.'), Priority = ThreadPriority.Highest };
+        thread.Start();
+    }
+
+    /// <summary>Makes the next frame a full picture, so a recording can begin there.</summary>
+    public void RequestKey() => wantKey = true;
+
+    void Run()
+    {
+        Com.RoInitialize(1);
+        uint task = 0;
+        Win32.AvSetMmThreadCharacteristicsW("Capture", ref task);
+        int wait = 250;
+        while (!stop.WaitOne(0))
+        {
+            long began = Clock.Now;
+            try
+            {
+                Film();
+                Problem = null;
+            }
+            catch (Exception e)
+            {
+                Problem = e is NativeError n && Dxgi.IsDeviceLost(n.Code) ? "The graphics driver restarted" : e.Message;
+                Log.Error($"Video {Device}", e);
+            }
+            if (stop.WaitOne(0)) break;
+            Restarts++;
+            wait = Clock.Now - began > 30 * Clock.Second ? 250 : Math.Min(wait * 2, 5000);
+            stop.WaitOne(wait);
+        }
+    }
+
+    void Film()
+    {
+        var monitor = Monitors.All().FirstOrDefault(m => m.Device == Device);
+        if (monitor == null) { Problem = "The monitor is off or unplugged"; stop.WaitOne(1000); return; }
+
+        using var gpu = new Gpu();
+        gpu.RaisePriority();
+        var config = settings.For(monitor.DesktopWidth, monitor.DesktopHeight);
+        VideoFormat? format = null;
+        void Done(byte* d, int n, long time, bool key)
+        {
+            if (format == null || stop.WaitOne(0)) return;   // told to stop: whoever comes next writes from here
+            sink.Video(d, n, time, key, format);
+            Frames++;
+            Interlocked.Exchange(ref lastFrame, Clock.Now);
+        }
+        using var encoder = new NvEncoder(gpu, config, Done);
+        Format = format = new VideoFormat(config.Width, config.Height, config.Fps, config.Hevc, encoder.Header);
+        using var scaler = new Scaler(gpu, config.Width, config.Height, Dxgi.RgbFull709, Dxgi.YuvStudio709);
+        long period = Clock.Second / config.Fps;
+        ScreenCapture? screen = null;
+        try
+        {
+            screen = new ScreenCapture(gpu, monitor.Handle, settings.Cursor, period / 2);
+            Log.Write($"Video {Device} ({monitor.Name}): {config.Width}x{config.Height} at {config.Fps} fps, {(config.Hevc ? "HEVC" : "H.264")}, up to {config.MaxKbps / 1000} Mbps, on {gpu.Name}");
+            Loop(gpu, encoder, scaler, ref screen, monitor, config);
+        }
+        finally { screen?.Dispose(); }
+    }
+
+    void Loop(Gpu gpu, NvEncoder encoder, Scaler scaler, ref ScreenCapture? screen, MonitorInfo monitor, EncoderConfig config)
+    {
+        using var timer = new Timer100ns();
+        bool any = false;
+        nint target = 0;
+        void Draw(nint texture, int w, int h, long time)
+        {
+            target = encoder.NextTexture();
+            if (target == 0) return;
+            scaler.Draw(texture, 0, w, h, target);
+            any = true;
+        }
+
+        // Frame numbers count from the start of the clock, so every monitor and every restart lands on the same grid
+        long i = Clock.Now * config.Fps / Clock.Second + 1;
+        long sinceKey = long.MaxValue / 2, lastNew = Clock.Now, lastCheck = Clock.Now, fresh = Clock.Now;
+        int quietFor = 10;
+        int keyEvery = config.Fps * 2;
+        while (!stop.WaitOne(0))
+        {
+            long due = i * Clock.Second / config.Fps;
+            timer.Wait(due - Clock.Now);
+            long now = Clock.Now;
+
+            if (screen!.TakeLatest(Draw)) { lastNew = now; quietFor = 10; }
+            else if (now - lastNew > quietFor * Clock.Second)
+            {
+                // Nothing moved for a while. Usually true, but screen capture has been known to go deaf after sleep or
+                // a mode change, so ask again from scratch. A new capture always starts with a picture.
+                screen.Dispose();
+                screen = new ScreenCapture(gpu, monitor.Handle, settings.Cursor, Clock.Second / config.Fps / 2);
+                fresh = now; lastNew = now;
+                quietFor = Math.Min(quietFor * 2, 60);
+            }
+            if (!any)
+            {
+                if (now - fresh > 3 * Clock.Second) throw new TimeoutException("Windows isn't sending the screen's picture");
+                i++;
+                continue;
+            }
+
+            bool key = wantKey || sinceKey >= keyEvery;
+            if (encoder.Encode(due, key)) { sinceKey = key ? 1 : sinceKey + 1; if (key) wantKey = false; }
+            else Skipped++;
+
+            if (now - lastCheck > Clock.Second)
+            {
+                lastCheck = now;
+                int lost = gpu.LostReason;
+                if (lost != 0) throw new NativeError(lost, "Graphics card");
+                var m = Monitors.Current.FirstOrDefault(x => x.Device == Device);
+                if (m == null || m.Handle != monitor.Handle || m.DesktopWidth != monitor.DesktopWidth || m.DesktopHeight != monitor.DesktopHeight)
+                {
+                    Log.Write($"Video {Device}: the monitor changed, starting over");
+                    return;
+                }
+            }
+
+            long next = Clock.Now * config.Fps / Clock.Second;
+            if (next > i + 1) { Skipped += next - i - 1; i = next; } else i++;
+        }
+    }
+
+    public void Dispose()
+    {
+        stop.Set();
+        if (!thread.Join(5000)) Log.Write($"Video {Device}: didn't stop in time, leaving it behind");
+    }
+}

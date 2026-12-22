@@ -1,0 +1,101 @@
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using Encore.Capture;
+
+namespace Encore.Core;
+
+/// <summary>How to film one kind of monitor (the main one, or all the others).</summary>
+public sealed class VideoChoice
+{
+    public int Fps { get; set; } = 60;
+    public Quality Quality { get; set; } = Quality.High;
+    /// <summary>Limits the short side: 1080 means 1080p. 0 keeps the monitor's own size.</summary>
+    public int MaxHeight { get; set; }
+    /// <summary>HEVC makes smaller files, H.264 plays everywhere.</summary>
+    public bool Hevc { get; set; }
+
+    public VideoSettings With(bool cursor) => new(Math.Clamp(Fps, 15, 240), Quality, MaxHeight, Hevc, cursor);
+}
+
+/// <summary>Everything the user can choose.</summary>
+public sealed class AppSettings
+{
+    public bool ReplayOn { get; set; } = true;
+    /// <summary>How far back Instant Replay reaches, up to 20.</summary>
+    public double ReplayMinutes { get; set; } = 5;
+
+    public VideoChoice Main { get; set; } = new();
+    public bool OtherMonitors { get; set; }
+    public VideoChoice Others { get; set; } = new() { Fps = 30, Quality = Quality.Medium };
+    public bool Cursor { get; set; } = true;
+
+    public bool Mic { get; set; } = true;
+    public string? MicId { get; set; }
+    public bool MicMuted { get; set; }
+    /// <summary>1 is unchanged, 2 is twice as loud.</summary>
+    public double MicVolume { get; set; } = 1;
+    public bool Discord { get; set; } = true;
+
+    /// <summary>Where clips go. The other three are only set when that kind has a place of its own.</summary>
+    public string Folder { get; set; } = DefaultFolder;
+    public string? ReplayFolder { get; set; }
+    public string? RecordingFolder { get; set; }
+    public string? ScreenshotFolder { get; set; }
+
+    public Dictionary<string, string> Keys { get; set; } = [];
+
+    public bool StartWithWindows { get; set; } = true;
+    public bool Popups { get; set; } = true;
+    public bool Sounds { get; set; } = true;
+    public string Theme { get; set; } = "Encore";
+
+    public const double MaxMinutes = 20;
+    public static string DefaultFolder => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyVideos), "Encore");
+
+    public static readonly JsonSerializerOptions Json = new() { WriteIndented = true, Converters = { new JsonStringEnumConverter() }, PropertyNameCaseInsensitive = true, DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull };
+
+    /// <summary>Reads the settings. A damaged file is set aside and the last good copy (or the defaults) used instead.</summary>
+    public static AppSettings Load()
+    {
+        foreach (var file in new[] { Paths.Settings, Paths.Settings + ".bak" })
+        {
+            try
+            {
+                if (!File.Exists(file)) continue;
+                var s = JsonSerializer.Deserialize<AppSettings>(File.ReadAllText(file), Json);
+                if (s != null) return s.Fix();
+            }
+            catch (Exception e) when (e is JsonException or IOException or UnauthorizedAccessException or NotSupportedException) { Log.Error($"Reading {Path.GetFileName(file)}", e); }
+        }
+        return new AppSettings().Fix();
+    }
+
+    public void Save()
+    {
+        Directory.CreateDirectory(Paths.Data);
+        var tmp = Paths.Settings + ".tmp";
+        File.WriteAllText(tmp, JsonSerializer.Serialize(this, Json));
+        if (File.Exists(Paths.Settings)) File.Replace(tmp, Paths.Settings, Paths.Settings + ".bak"); else File.Move(tmp, Paths.Settings);
+    }
+
+    /// <summary>Whatever the file said, keep it within what works.</summary>
+    public AppSettings Fix()
+    {
+        ReplayMinutes = double.IsFinite(ReplayMinutes) ? Math.Clamp(ReplayMinutes, 0.25, MaxMinutes) : 5;
+        MicVolume = double.IsFinite(MicVolume) ? Math.Clamp(MicVolume, 0, 4) : 1;
+        Main ??= new(); Others ??= new(); Keys ??= [];
+        Folder = Good(Folder) ?? DefaultFolder;
+        ReplayFolder = Good(ReplayFolder); RecordingFolder = Good(RecordingFolder); ScreenshotFolder = Good(ScreenshotFolder);
+        return this;
+    }
+
+    static string? Good(string? f)
+    {
+        try { return string.IsNullOrWhiteSpace(f) || !Path.IsPathFullyQualified(f) ? null : Path.TrimEndingDirectorySeparator(Path.GetFullPath(f)); }
+        catch (Exception e) when (e is ArgumentException or NotSupportedException or PathTooLongException) { return null; }
+    }
+
+    public AppSettings Copy() => JsonSerializer.Deserialize<AppSettings>(JsonSerializer.Serialize(this, Json), Json)!;
+
+    public Audio.AudioSettings ForAudio() => new(Discord, Mic, MicId, (float)MicVolume);
+}

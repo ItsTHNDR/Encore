@@ -1,0 +1,326 @@
+using System.Collections.Concurrent;
+using System.Runtime.InteropServices;
+using Encore.Audio;
+using Encore.Core;
+using Microsoft.Win32.SafeHandles;
+
+namespace Encore.Media;
+
+/// <summary>
+/// A recording being written. While it runs, the file is a chain of one-second pieces that each stand on their own, so
+/// a crash or power cut loses a second at most. When it's done, the pieces are covered by one normal index at the end.
+/// </summary>
+public sealed unsafe class RecordingFile : IDisposable
+{
+    /// <summary>Added to the name until the recording is done.</summary>
+    public const string Unfinished = ".recording";
+    /// <summary>Recording stops by itself when the drive has less room than this.</summary>
+    public const long MinimumFree = 1L << 30;
+
+    readonly string path;
+    readonly int[] soundTracks;
+    readonly VideoFormat format;
+    readonly DateTime created = DateTime.Now;
+    readonly BlockingCollection<(Packet Packet, byte[]? Sound)> queue = [];
+    readonly Thread writer;
+    readonly object gate = new();
+
+    SafeFileHandle? file;
+    long end;
+    int number = 1;
+    Track video = null!;
+    readonly List<Track> tracks = [];
+    readonly List<SoundLine> lines = [];
+    readonly List<(long From, long To, long At)> pieces = [];
+    int[] pieceOf = [];
+    long lastFlush = Clock.Now;
+    Packet held;            // the newest frame waits for the next one, which tells how long it lasts
+    bool holding;
+    long videoAt;           // where the next frame goes on the file's timeline
+    long soundUntil = long.MinValue;
+
+    // The second being collected
+    sealed class Part { public readonly List<(Packet P, byte[]? Sound, int Size, int Duration, bool Key)> Items = []; public long Start; public int Bytes; }
+    Part[] parts = [];
+
+    long pausedAt = long.MaxValue, resumedAt = long.MaxValue, stopAt = long.MaxValue;
+    bool waitingForKey = true;
+
+    public string Path => path;
+    public VideoFormat Format => format;
+    public Exception? Failed { get; private set; }
+    /// <summary>The drive is nearly full: finish now, while there's room for the index.</summary>
+    public bool OutOfSpace { get; private set; }
+    /// <summary>Length so far, in 100 ns units.</summary>
+    public long Duration => Interlocked.Read(ref videoAt);
+    public long Bytes => Interlocked.Read(ref end);
+
+    public RecordingFile(string target, VideoFormat f, int[] sound)
+    {
+        path = target; format = f; soundTracks = sound;
+        writer = new Thread(Run) { IsBackground = true, Name = "Recording", Priority = ThreadPriority.AboveNormal };
+        writer.Start();
+    }
+
+    /// <summary>Hands over a frame. Takes its own reference to the memory, so it's never copied.</summary>
+    public void Video(in Packet p)
+    {
+        lock (gate)
+        {
+            if (p.Time >= stopAt || (p.Time >= pausedAt && p.Time < resumedAt)) return;
+            if (pausedAt != long.MaxValue && p.Time >= resumedAt) { waitingForKey = true; pausedAt = resumedAt = long.MaxValue; }
+            if (waitingForKey) { if (!p.Key) return; waitingForKey = false; }
+            if (queue.IsAddingCompleted) return;
+        }
+        p.Block.AddRef();
+        queue.Add((p, null));
+    }
+
+    public void Sound(int track, long time, byte[] data)
+    {
+        if (!queue.IsAddingCompleted) try { queue.Add((new Packet(null!, 0, data.Length, time, track, true, null), data)); } catch (InvalidOperationException) { }
+    }
+
+    public void Pause(long time) { lock (gate) { pausedAt = time; resumedAt = long.MaxValue; } }
+    /// <summary>The caller also asks the camera for a full picture, since video can only continue from one.</summary>
+    public void Resume(long time) { lock (gate) { resumedAt = time; pauses.Add((pausedAt, time)); } }
+
+    void Run()
+    {
+        try
+        {
+            foreach (var (p, sound) in queue.GetConsumingEnumerable())
+            {
+                if (Failed != null) { if (sound == null) p.Block.Release(); continue; }
+                try
+                {
+                    if (sound == null) AddVideo(p); else AddSound(p, sound);
+                    if (file != null && Clock.Now - lastFlush > 2 * Clock.Second) Flush();   // paused: don't leave the last bit in memory
+                }
+                catch (Exception e) { Failed = e; Log.Error("Recording", e); }
+            }
+        }
+        finally { if (holding) { held.Block.Release(); holding = false; } }
+    }
+
+    void Open(long start)
+    {
+        Directory.CreateDirectory(System.IO.Path.GetDirectoryName(path)!);
+        file = File.OpenHandle(path + Unfinished, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.Read);
+        video = Track.ForVideo(format);
+        tracks.Add(video);
+        foreach (int t in soundTracks) { var l = new SoundLine(AudioEngine.Names[t], start); lines.Add(l); tracks.Add(l.Track); }
+        parts = [.. tracks.Select(_ => new Part())];
+        pieceOf = new int[soundTracks.Length];
+
+        var b = new Boxes();
+        Mp4Writer.FileType(b, tracks);
+        b.U32(16).Tag("free").Zero(8);   // turns into the start of one big data box at the end
+        b.Box("moov", () =>
+        {
+            Mp4Writer.MovieHeader(b, 0, 0, tracks.Count + 1);
+            for (int i = 0; i < tracks.Count; i++)
+                Mp4Writer.TrackBox(b, tracks[i], i + 1, i < 2, 0, () =>
+                {
+                    b.Full("stts", 0, 0, () => b.U32(0)); b.Full("stsc", 0, 0, () => b.U32(0));
+                    b.Full("stsz", 0, 0, () => b.U32(0).U32(0)); b.Full("stco", 0, 0, () => b.U32(0));
+                }, edit: true);
+            b.Box("mvex", () => { for (int i = 0; i < tracks.Count; i++) b.Full("trex", 0, 0, () => b.U32(i + 1).U32(1).U32(0).U32(0).U32(0)); });
+        });
+        RandomAccess.Write(file, b.Written, 0);
+        Interlocked.Exchange(ref end, b.Length);
+    }
+
+    long OneFrame => Clock.Second / format.Fps;
+
+    void AddVideo(in Packet p)
+    {
+        if (file == null) { Open(p.Time); pieces.Add((p.Time, long.MaxValue, 0)); }
+        if (holding)
+        {
+            long gap = p.Time - held.Time;
+            bool cut = p.Key && (gap > ClipBuilder.LongestFreeze || PausedBetween(held.Time, p.Time));
+            long step = cut ? 1 : Math.Max(1, (gap * format.Fps + Clock.Second / 2) / Clock.Second);
+            Settle((int)step);
+            if (cut)
+            {
+                pieces[^1] = pieces[^1] with { To = held.Time + OneFrame };
+                pieces.Add((p.Time, long.MaxValue, videoAt));
+            }
+        }
+        held = p; holding = true;
+        if (parts[0].Items.Count >= format.Fps) Flush();
+    }
+
+    readonly List<(long From, long To)> pauses = [];
+    /// <summary>A pause is cut out of the video no matter how short it was.</summary>
+    bool PausedBetween(long a, long b) { lock (gate) return pauses.Any(x => x.From > a - OneFrame && x.To <= b + OneFrame); }
+
+    /// <summary>The held frame's length is known now: it can go in.</summary>
+    void Settle(int frames)
+    {
+        parts[0].Items.Add((held, null, held.Size, frames * 1000, held.Key));
+        parts[0].Bytes += held.Size;
+        Interlocked.Add(ref videoAt, frames * Clock.Second / format.Fps);
+        holding = false;
+    }
+
+    void AddSound(in Packet p, byte[] data)
+    {
+        soundUntil = Math.Max(soundUntil, p.Time);
+        if (file == null) return;
+        int i = Array.IndexOf(soundTracks, p.Track);
+        if (i < 0) return;
+        long half = Clock.FromSamples(AacEncoder.Frame / 2), whole = Clock.FromSamples(AacEncoder.Frame);
+        ref int k = ref pieceOf[i];
+        while (k < pieces.Count - 1 && p.Time + half >= pieces[k].To) k++;
+        var piece = pieces[k];
+        if (p.Time + whole <= piece.From || p.Time >= piece.To || p.Time >= stopAt) return;
+        int gap = lines[i].Fit(p.Time, piece.From, piece.At);
+        if (gap < 0) return;
+        for (int j = 0; j < gap; j++) Put(i, AacEncoder.Silence);
+        Put(i, data);
+    }
+
+    void Put(int line, byte[] data)
+    {
+        var part = parts[line + 1];
+        part.Items.Add((default, data, data.Length, AacEncoder.Frame, true));
+        part.Bytes += data.Length;
+        lines[line].Track.Table.Add(data.Length, AacEncoder.Frame);
+    }
+
+    /// <summary>Writes the collected second: a small index of its own, then the data.</summary>
+    void Flush()
+    {
+        lastFlush = Clock.Now;
+        if (parts.All(p => p.Items.Count == 0)) return;
+        var b = new Boxes();
+        var offsets = new int[parts.Length];
+        b.Box("moof", () =>
+        {
+            b.Full("mfhd", 0, 0, () => b.U32(number++));
+            for (int i = 0; i < parts.Length; i++)
+            {
+                var part = parts[i];
+                if (part.Items.Count == 0) continue;
+                b.Box("traf", () =>
+                {
+                    b.Full("tfhd", 0, 0x20000, () => b.U32(i + 1));
+                    b.Full("tfdt", 1, 0, () => b.U64(part.Start));
+                    b.Full("trun", 0, 0x701, () =>
+                    {
+                        b.U32(part.Items.Count);
+                        offsets[i] = b.Length;
+                        b.U32(0);
+                        foreach (var x in part.Items) b.U32(x.Duration).U32(x.Size).U32(x.Key ? 0x02000000 : 0x01010000);
+                    });
+                });
+            }
+        });
+        int head = b.Length, total = parts.Sum(p => p.Bytes);
+        b.U32(total + 8).Tag("mdat");
+        long at = end + b.Length;
+        int rel = b.Length;
+        for (int i = 0; i < parts.Length; i++)
+        {
+            if (parts[i].Items.Count == 0) continue;
+            b.Patch32(offsets[i], rel);
+            tracks[i].Table.Chunks.Add((at, parts[i].Items.Count));
+            rel += parts[i].Bytes; at += parts[i].Bytes;
+        }
+
+        using (var o = new Mp4Writer.Out(file!, end))
+        {
+            fixed (byte* p = b.Written) o.Write(p, b.Length);
+            for (int i = 0; i < parts.Length; i++)
+            {
+                var part = parts[i];
+                foreach (var x in part.Items)
+                {
+                    if (x.Sound != null) { o.Copy(new Sample { Where = x.Sound, Size = x.Size }); part.Start += x.Duration; continue; }
+                    o.Copy(new Sample { Where = x.P.Block, Offset = x.P.Offset, Size = x.Size });
+                    x.P.Block.Release();
+                    video.Table.Add(x.Size, x.Duration, 0, x.Key);
+                    part.Start += x.Duration;
+                }
+                part.Items.Clear(); part.Bytes = 0;
+            }
+            o.Flush();
+            Interlocked.Exchange(ref end, o.Position);
+        }
+        if (number % 5 == 0 && Free(path) is { } free && free < MinimumFree) OutOfSpace = true;
+    }
+
+    public static long? Free(string path)
+    {
+        try { return new DriveInfo(System.IO.Path.GetPathRoot(System.IO.Path.GetFullPath(path))!).AvailableFreeSpace; }
+        catch (Exception e) when (e is IOException or ArgumentException or UnauthorizedAccessException) { return null; }
+    }
+
+    /// <summary>
+    /// Ends the recording at this moment and turns it into a normal file. Waits a moment for the last bit of sound.
+    /// Returns the finished file's path, or null if nothing was recorded.
+    /// </summary>
+    public string? Finish(long time)
+    {
+        lock (gate) stopAt = Math.Min(stopAt, time);
+        for (int i = 0; i < 100 && Volatile.Read(ref soundUntil) < Math.Min(time, pausedAt) && Failed == null && soundTracks.Length > 0; i++) Thread.Sleep(20);
+        queue.CompleteAdding();
+        writer.Join();
+        if (file == null) return null;
+        try
+        {
+            if (Failed == null)
+            {
+                if (holding) { Settle(1); }
+                for (int i = 0; i < lines.Count; i++) for (int n = lines[i].Needed(videoAt) - lines[i].Track.Table.Count; n > 0; n--) Put(i, AacEncoder.Silence);
+                Flush();
+            }
+            Seal(file, end, tracks, created);
+        }
+        finally
+        {
+            foreach (var p in parts) { foreach (var x in p.Items) if (x.Sound == null) x.P.Block.Release(); p.Items.Clear(); }
+            file.Dispose();
+        }
+        File.Move(path + Unfinished, path, false);
+        return path;
+    }
+
+    /// <summary>Writes the normal index at the end and hides the one-second pieces inside one big data box.</summary>
+    static void Seal(SafeFileHandle f, long end, List<Track> tracks, DateTime created)
+    {
+        RandomAccess.SetLength(f, end);
+        var start = new Boxes();
+        Mp4Writer.FileType(start, tracks);
+        var b = new Boxes();
+        Mp4Writer.Movie(b, tracks, created, end > 0xF000_0000L);
+        RandomAccess.Write(f, b.Written, end);
+        RandomAccess.FlushToDisk(f);
+        var big = new Boxes();
+        big.U32(1).Tag("mdat").U64(end - start.Length);
+        RandomAccess.Write(f, big.Written, start.Length);
+    }
+
+    /// <summary>Finishes a recording that was cut off by a crash or power loss. Returns the clip's path, or null if there's nothing in it.</summary>
+    public static string? Recover(string unfinished)
+    {
+        var target = unfinished[..^Unfinished.Length];
+        List<Track> tracks; long good; bool open; DateTime made = File.GetCreationTime(unfinished);
+        using (var r = new Mp4Reader(unfinished, false)) { tracks = r.Tracks; good = r.GoodUntil; open = r.Fragmented; }
+        if (open)
+        {
+            tracks.RemoveAll(t => t.Table.Count == 0);
+            if (!tracks.Any(t => t.Video)) { File.Delete(unfinished); return null; }
+            using var f = File.OpenHandle(unfinished, FileMode.Open, FileAccess.ReadWrite, FileShare.Read);
+            Seal(f, good, tracks, made);
+        }
+        else if (tracks.All(t => t.Duration == 0)) { File.Delete(unfinished); return null; }   // stopped before the first second was written
+        for (int i = 2; File.Exists(target); i++) target = System.IO.Path.Combine(System.IO.Path.GetDirectoryName(unfinished)!, $"{System.IO.Path.GetFileNameWithoutExtension(unfinished[..^Unfinished.Length])} ({i}).mp4");
+        File.Move(unfinished, target);
+        return target;
+    }
+
+    public void Dispose() { if (!queue.IsAddingCompleted) queue.CompleteAdding(); }
+}

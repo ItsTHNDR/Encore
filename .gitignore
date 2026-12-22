@@ -1,0 +1,10 @@
+bin/
+obj/
+publish/
+dist/
+src/Tests/
+
+# graphify (local only)
+/.claude/
+/CLAUDE.md
+/graphify-out/
