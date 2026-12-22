@@ -605,6 +605,7 @@ public sealed class RecordingEngine : IDisposable
 
     public void Dispose()
     {
+        if (stop.WaitOne(0)) return;
         stop.Set();
         keeper.Join(3000);
         if (session != null) StopRecording().Wait(15000);

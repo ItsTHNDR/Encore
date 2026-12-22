@@ -42,9 +42,15 @@ public static class Ipc
     }
 
     /// <summary>Is there an engine right now?</summary>
-    public static bool EngineRuns()
+    public static bool EngineRuns() => Runs("Engine");
+    public static bool WindowOpen() => Runs("Window");
+
+    /// <summary>The window goes when Encore is quit. It still asks first if a clip has changes that aren't saved.</summary>
+    public static void CloseWindow() { if (EventWaitHandle.TryOpenExisting(Name("CloseWindow"), out var close)) using (close) close.Set(); }
+
+    static bool Runs(string what)
     {
-        if (!Mutex.TryOpenExisting(Name("Engine"), out var m)) return false;
+        if (!Mutex.TryOpenExisting(Name(what), out var m)) return false;
         using (m)
         {
             if (!Take(m, 0)) return true;

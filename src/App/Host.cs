@@ -195,7 +195,7 @@ public sealed class Host : ApplicationContext
         {
             case "status": return new() { Status = engine.Status() };
             case "settings": return On(() => new Answer { Settings = settings, Taken = keys.Taken });
-            case "use" when a.Settings is { } s: return On(() => { s.MicMuted = settings.MicMuted; Use(s); return new Answer { Settings = settings, Taken = keys.Taken }; });
+            case "use" when a.Settings is { } s: return On(() => { (s.MicMuted, s.ReplayOn) = (settings.MicMuted, settings.ReplayOn); Use(s); return new Answer { Settings = settings, Taken = keys.Taken }; });
             case "keys": return On(() => { keys.Enable(a.On ?? true, settings); return new Answer { Taken = keys.Taken }; });   // off while a new key is being picked
             case "save": Do(Command.SaveReplay); break;
             case "record": Do(Command.Record); break;
@@ -204,6 +204,10 @@ public sealed class Host : ApplicationContext
             case "mute": On(() => { Mute(a.On ?? !settings.MicMuted); return 0; }); break;
             case "replay": On(() => { Replay(a.On ?? !settings.ReplayOn); return 0; }); break;
             case "quit": ui.BeginInvoke(Quit); break;
+#if SELFTEST
+            case "crash": Gpu.Crashed = true; break;
+            case "menu": On(() => { Label(); menu.CreateControl(); menu.PerformLayout(); using var b = new Bitmap(menu.Width, menu.Height); menu.DrawToBitmap(b, new(0, 0, b.Width, b.Height)); b.Save(Path.Combine(Paths.Data, "menu.png")); return 0; }); break;
+#endif
             default: return new() { Error = $"Don't know \"{a.Do}\"" };
         }
         return new() { Status = engine.Status() };
@@ -219,7 +223,7 @@ public sealed class Host : ApplicationContext
         catch (Exception e) { Log.Error("Opening the window", e); }
     }
 
-    void Quit() { Log.Write("Quit"); Close(); ExitThread(); }
+    void Quit() { Log.Write("Quit"); Ipc.CloseWindow(); Close(); ExitThread(); }
 
     /// <summary>Finishes what's being written, then stops everything.</summary>
     void Close()

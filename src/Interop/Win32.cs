@@ -152,6 +152,14 @@ public static unsafe class Win32
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern uint RegisterWindowMessageW(string name);
 }
 
+/// <summary>Tells Windows that this thread has picture or sound to deliver on time, busy PC or not. Until it's disposed.</summary>
+public readonly struct OnTime : IDisposable
+{
+    readonly nint h;
+    public OnTime(string task) { uint i = 0; h = Win32.AvSetMmThreadCharacteristicsW(task, ref i); }
+    public void Dispose() { if (h != 0) Win32.AvRevertMmThreadCharacteristics(h); }
+}
+
 /// <summary>Waits for a precise moment (Windows' normal sleep can be up to 15 ms late).</summary>
 public sealed unsafe class Timer100ns : IDisposable
 {

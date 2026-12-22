@@ -19,7 +19,9 @@
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ServerGarbageCollection>false</ServerGarbageCollection>
     <ConcurrentGarbageCollection>true</ConcurrentGarbageCollection>
-    <DefineConstants Condition="Exists('$(MSBuildProjectDirectory)\Tests')">$(DefineConstants);SELFTEST</DefineConstants>
+    <!-- The checks (src\Tests, only on the PC Encore is made on) are never part of what gets published -->
+    <WithTests Condition="Exists('$(MSBuildProjectDirectory)\Tests') and '$(_IsPublishing)' != 'true'">true</WithTests>
+    <DefineConstants Condition="'$(WithTests)' == 'true'">$(DefineConstants);SELFTEST</DefineConstants>
   </PropertyGroup>
 
   <!-- One exe with everything inside (the .NET runtime too), nothing to install.
@@ -33,6 +35,10 @@
     <DebugType>none</DebugType>
     <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
   </PropertyGroup>
+
+  <ItemGroup Condition="'$(WithTests)' != 'true'">
+    <Compile Remove="Tests\**" />
+  </ItemGroup>
 
   <ItemGroup>
     <EmbeddedResource Include="app.ico" LogicalName="app.ico" Condition="Exists('app.ico')" />

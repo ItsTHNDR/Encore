@@ -38,6 +38,56 @@ public abstract class ClipCanvas(MainWindow window, ClipStore store) : Canvas
     {
         string id = "clip:" + c.Path;
         float h = Ease(id + "~", Hot(id) || Hot(id + ":folder") || Hot(id + ":more"));
+        if (h > 0) DrawCard(g, r, c, h); else g.DrawImageUnscaled(Still(c, r.Size, g), r.Location);
+        Hit(id, r, () => Window.Open(c), menu: at => More(c, at));
+        CardButtons(g, r, c, drawn: h <= 0);
+    }
+
+    void CardButtons(Graphics g, Rectangle r, Clip c, bool drawn)
+    {
+        string id = "clip:" + c.Path;
+        int y = r.Y + r.Width * 9 / 16 + S(14);
+        Button(g, id + ":folder", new Rectangle(r.Right - S(76), y, S(34), S(34)), "", () => Reveal(c.Path), Look.Quiet, Glyphs.Folder, tip: "Open where it's saved", drawn: drawn);
+        Button(g, id + ":more", new Rectangle(r.Right - S(42), y, S(34), S(34)), "", () => More(c, new Point(r.Right - S(42), y + S(36))), Look.Quiet, Glyphs.More, drawn: drawn);
+    }
+
+    readonly Dictionary<string, (string Of, Bitmap Picture)> stills = [];
+    long stillPixels;
+
+    /// <summary>A card nobody points at, as a picture. Drawing dozens of them for every little thing that moves would be slow in a big window.</summary>
+    Bitmap Still(Clip c, Size size, Graphics to)
+    {
+        var of = $"{size} {K} {Theme.Current.Name} {DateTime.Today:d} {TitleOf(c)} {c.When} {c.Size} {c.Info?.Seconds} {c.Broken} {Store.Thumb(c)?.GetHashCode()}";
+        if (stills.TryGetValue(c.Path, out var had))
+        {
+            if (had.Of == of) return had.Picture;
+            stillPixels -= had.Picture.Width * had.Picture.Height;
+            had.Picture.Dispose();
+        }
+        if (stillPixels > 20_000_000) DropStills();   // more than twice a 4K screen
+        var b = new Bitmap(size.Width, size.Height, System.Drawing.Imaging.PixelFormat.Format32bppRgb);
+        b.SetResolution(to.DpiX, to.DpiY);
+        using (var g = Graphics.FromImage(b))
+        {
+            g.Clear(Back);
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+            var r = new Rectangle(Point.Empty, size);
+            DrawCard(g, r, c, 0);
+            int y = r.Width * 9 / 16 + S(14);
+            Glyph(g, Glyphs.Folder, Theme.Text2, new Rectangle(r.Right - S(76), y, S(34), S(34)));
+            Glyph(g, Glyphs.More, Theme.Text2, new Rectangle(r.Right - S(42), y, S(34), S(34)));
+        }
+        stills[c.Path] = (of, b);
+        stillPixels += size.Width * size.Height;
+        return b;
+    }
+
+    void DropStills() { foreach (var s in stills.Values) s.Picture.Dispose(); stills.Clear(); stillPixels = 0; }
+    protected override void Dispose(bool disposing) { if (disposing) DropStills(); base.Dispose(disposing); }
+
+    void DrawCard(Graphics g, Rectangle r, Clip c, float h)
+    {
         Theme.Fill(g, Theme.Mix(Theme.Card, Theme.CardHover, h), r, S(12));
         var p = new Rectangle(r.X, r.Y, r.Width, r.Width * 9 / 16);
 
@@ -47,7 +97,7 @@ public abstract class ClipCanvas(MainWindow window, ClipStore store) : Canvas
             float d = S(24);
             shape.AddArc(p.X, p.Y, d, d, 180, 90); shape.AddArc(p.Right - d, p.Y, d, d, 270, 90);
             shape.AddLine(p.Right, p.Bottom, p.X, p.Bottom); shape.CloseFigure();
-            if (Store.Thumb(c) is { } t) g.DrawImageUnscaled(Cut(t, p.Size), p.Location);
+            if (Store.Thumb(c) is { } t) g.DrawImageUnscaled(Cut(t, p.Size, g), p.Location);
             else
             {
                 using (var b = new SolidBrush(Theme.Mix(Theme.Card, Color.Black, 0.35f))) g.FillPath(b, shape);
@@ -81,21 +131,18 @@ public abstract class ClipCanvas(MainWindow window, ClipStore store) : Canvas
         var full = $"{when} \u00b7 {Bytes(c.Size)}";
         int room = r.Width - S(20) - buttons;
         Write(g, WidthOf(full, Theme.Small) <= room ? full : when, Theme.Small, Theme.Text2, new Rectangle(x, y + S(21), room, S(20)));
-
-        Hit(id, r, () => Window.Open(c), menu: at => More(c, at));
-        Button(g, id + ":folder", new Rectangle(r.Right - S(76), y + S(4), S(34), S(34)), "", () => Reveal(c.Path), Look.Quiet, Glyphs.Folder, tip: "Open where it's saved");
-        Button(g, id + ":more", new Rectangle(r.Right - S(42), y + S(4), S(34), S(34)), "", () => More(c, new Point(r.Right - S(42), y + S(40))), Look.Quiet, Glyphs.More);
     }
 
     static readonly Dictionary<Bitmap, Bitmap> cuts = [];
 
     /// <summary>A clip's picture in the size it's shown at, with the card's round corners. Kept, so scrolling and hovering stay smooth.</summary>
-    Bitmap Cut(Bitmap t, Size size)
+    Bitmap Cut(Bitmap t, Size size, Graphics to)
     {
         if (cuts.TryGetValue(t, out var had) && had.Size == size) return had;
-        if (cuts.Count > 200) { foreach (var old in cuts.Values) old.Dispose(); cuts.Clear(); }
+        if (cuts.Count > 40) { foreach (var old in cuts.Values) old.Dispose(); cuts.Clear(); }
         had?.Dispose();
         var r = new Bitmap(size.Width, size.Height, System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
+        r.SetResolution(to.DpiX, to.DpiY);
         using var g = Graphics.FromImage(r);
         g.SmoothingMode = SmoothingMode.AntiAlias;
         g.PixelOffsetMode = PixelOffsetMode.HighQuality;

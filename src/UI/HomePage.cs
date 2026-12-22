@@ -106,7 +106,8 @@ sealed class HomePage(MainWindow window, ClipStore store) : ClipCanvas(window, s
         var big = Length(Math.Floor(have));
         int bw = WidthOf(big, Theme.Big);
         Write(g, big, Theme.Big, on ? Theme.TextMain : Theme.Text3, new Rectangle(x, y, bw + S(8), S(40)));
-        Write(g, have >= want - 1.5 && on ? "ready to save" : $"of {Length(want)} ready", Theme.Body, Theme.Text2, new Rectangle(x + bw + S(10), y + S(8), w / 2, S(30)));
+        var ready = have >= want - 1.5 && on ? "ready to save" : $"of {Length(want)} ready";
+        Write(g, ready, Theme.Body, Theme.Text2, new Rectangle(x + bw + S(10), y + S(8), w / 2, S(30)));
         long now = s.MemoryBytes + s.DiskBytes;
         if (on && have > 8)
         {
@@ -114,7 +115,9 @@ sealed class HomePage(MainWindow window, ClipStore store) : ClipCanvas(window, s
             var full = (long)(now * Math.Max(1, want / have));
             var text = have >= want - 1.5 ? $"{Bytes(now)} of memory" : $"{Bytes(now)}, about {Bytes(full)} when full";
             if (s.DiskBytes > 0) text = $"{Bytes(s.MemoryBytes)} of memory, {Bytes(s.DiskBytes)} on disk";
-            Write(g, text, Theme.Small, Theme.Text3, new Rectangle(x + w / 2 - S(10), y + S(9), w / 2 + S(10), S(28)), Theme.Right);
+            int room = w - bw - S(10) - WidthOf(ready, Theme.Body) - S(14);
+            if (WidthOf(text, Theme.Small) > room) text = Bytes(now);
+            if (WidthOf(text, Theme.Small) <= room) Write(g, text, Theme.Small, Theme.Text3, new Rectangle(x + w - room, y + S(9), room, S(28)), Theme.Right);
         }
         y += S(46);
         Theme.Fill(g, Theme.Track, new RectangleF(x, y, w, S(5)), S(3));
@@ -168,7 +171,7 @@ sealed class HomePage(MainWindow window, ClipStore store) : ClipCanvas(window, s
         Badge(g, x, y, muted || !on ? Glyphs.MicOff : Glyphs.Mic, !on ? Theme.Text3 : muted ? Theme.Red : Theme.Good);
         int bw = Math.Max(S(84), ButtonWidth(muted ? "Unmute" : "Mute")), kw = 0;
         var key = KeyCombo.For(set, Command.MuteMic).ToString();
-        if (on && key != "") kw = KeyCaps(g, key, r.Right - S(20) - bw - S(12), r.Y + (r.Height - S(24)) / 2, S(24), right: true) + S(12);
+        if (on && key != "" && r.Width > S(400)) kw = KeyCaps(g, key, r.Right - S(20) - bw - S(12), r.Y + (r.Height - S(24)) / 2, S(24), right: true) + S(12);
         int tw = r.Width - S(74) - S(20) - bw - kw - S(16);
         Write(g, "Microphone", Theme.Strong, Theme.TextMain, new Rectangle(x + S(54), y - S(1), tw, S(22)));
         Write(g, !on ? "Off" : muted ? "Muted" : s.MicName ?? "", Theme.Small, muted && on ? Theme.Red : Theme.Text2, new Rectangle(x + S(54), y + S(18), tw, S(19)));
@@ -191,7 +194,7 @@ sealed class HomePage(MainWindow window, ClipStore store) : ClipCanvas(window, s
         int x = r.X + S(20), y = r.Y + (r.Height - S(40)) / 2, bw = S(84);
         Badge(g, x, y, Glyphs.Camera, Theme.Accent);
         var key = KeyCombo.For(set, Command.Screenshot).ToString();
-        int kw = key == "" ? 0 : KeyCaps(g, key, r.Right - S(20) - bw - S(12), r.Y + (r.Height - S(24)) / 2, S(24), right: true) + S(12);
+        int kw = key == "" || r.Width <= S(400) ? 0 : KeyCaps(g, key, r.Right - S(20) - bw - S(12), r.Y + (r.Height - S(24)) / 2, S(24), right: true) + S(12);
         int tw = r.Width - S(74) - S(20) - bw - kw - S(12);
         Write(g, "Screenshot", Theme.Strong, Theme.TextMain, new Rectangle(x + S(54), y + S(1), tw, S(22)));
         Write(g, "The monitor your mouse is on", Theme.Small, Theme.Text2, new Rectangle(x + S(54), y + S(20), tw, S(19)));

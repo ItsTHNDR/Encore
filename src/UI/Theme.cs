@@ -72,7 +72,14 @@ public static class Theme
     public static Color Mix(Color a, Color b, float t) => Color.FromArgb((int)(a.R + (b.R - a.R) * t), (int)(a.G + (b.G - a.G) * t), (int)(a.B + (b.B - a.B) * t));
 
     /// <summary>A size in design pixels, scaled to the monitor the control is on.</summary>
-    public static int S(this Control c, float v) => (int)Math.Round(v * c.DeviceDpi / 96f);
+    public static int S(this Control c, float v) => (int)Math.Round(v * c.Zoom());
+    /// <summary>1 at 100% scaling, 1.5 at 150%.</summary>
+#if SELFTEST
+    public static float Pretend;
+    public static float Zoom(this Control c) => Pretend > 0 ? Pretend : c.DeviceDpi / 96f;
+#else
+    public static float Zoom(this Control c) => c.DeviceDpi / 96f;
+#endif
 
     public static GraphicsPath Round(RectangleF r, float radius)
     {

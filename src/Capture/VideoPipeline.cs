@@ -71,8 +71,7 @@ public sealed unsafe class VideoPipeline : IDisposable
     void Run()
     {
         Com.RoInitialize(1);
-        uint task = 0;
-        Win32.AvSetMmThreadCharacteristicsW("Capture", ref task);
+        using var _ = new OnTime("Capture");
         int wait = 250;
         while (!stop.WaitOne(0))
         {
@@ -95,8 +94,18 @@ public sealed unsafe class VideoPipeline : IDisposable
     {
         var monitor = Monitors.All().FirstOrDefault(m => m.Device == Device);
         if (monitor == null) { Problem = "The monitor is off or unplugged"; return; }
+#if SELFTEST
+        if (Gpu.Crashed) throw new NativeError(unchecked((int)0x887A0007), "Graphics card");
+#endif
 
-        using var gpu = new Gpu();
+        var gpu = Gpu.Borrow();
+        bool fine = false;
+        try { Film(gpu, monitor); fine = true; }
+        finally { if (fine) gpu.GiveBack(); else gpu.Dispose(); }
+    }
+
+    void Film(Gpu gpu, MonitorInfo monitor)
+    {
         gpu.RaisePriority();
         var config = settings.For(monitor.DesktopWidth, monitor.DesktopHeight);
         VideoFormat? format = null;

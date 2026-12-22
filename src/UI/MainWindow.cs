@@ -52,6 +52,7 @@ public sealed class MainWindow : Form
         Log.Role("window");
         using var only = new Mutex(false, Ipc.Name("Window"));
         using var show = new EventWaitHandle(false, EventResetMode.AutoReset, Ipc.Name("ShowWindow"));
+        using var close = new EventWaitHandle(false, EventResetMode.AutoReset, Ipc.Name("CloseWindow"));
         if (!Ipc.Take(only, 0)) { AllowSetForegroundWindow(-1); show.Set(); return 0; }
         Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
         Application.ThreadException += (_, e) => Log.Error("Window", e.Exception);
@@ -60,10 +61,12 @@ public sealed class MainWindow : Form
         Theme.Apply(Themes.ByName(AppSettings.Load().Theme));
         using var w = new MainWindow();
         _ = w.Handle;
-        var wait = ThreadPool.RegisterWaitForSingleObject(show, (_, _) => { try { w.BeginInvoke(w.ComeUp); } catch (InvalidOperationException) { } }, null, -1, false);
+        RegisteredWaitHandle On(WaitHandle told, Action act) => ThreadPool.RegisterWaitForSingleObject(told, (_, _) => { try { w.BeginInvoke(act); } catch (InvalidOperationException) { } }, null, -1, false);
+        RegisteredWaitHandle showing = On(show, w.ComeUp), closing = On(close, w.Close);
         w.Shown += async (_, _) => { w.ComeUp(); await w.Link.Start(); };
         Application.Run(w);
-        wait.Unregister(null);
+        showing.Unregister(null);
+        closing.Unregister(null);
         return 0;
     }
 
@@ -211,7 +214,13 @@ public sealed class MainWindow : Form
 
     protected override void OnFormClosing(FormClosingEventArgs e)
     {
-        if (shown is EditorPage { Busy: true } && e.CloseReason == CloseReason.UserClosing) { e.Cancel = true; Toast("Still saving, one moment"); return; }
+        if (e.CloseReason == CloseReason.UserClosing && shown is EditorPage { Leaving: false } clip && (clip.Busy || clip.Edited))
+        {
+            e.Cancel = true;
+            if (WindowState == FormWindowState.Minimized) ComeUp();
+            clip.LeaveFor(() => { clip.Leaving = true; Close(); });
+            return;
+        }
         base.OnFormClosing(e);
         var b = WindowState == FormWindowState.Normal ? Bounds : RestoreBounds;
         (memory.X, memory.Y, memory.Width, memory.Height, memory.Maximized) = (b.X, b.Y, b.Width, b.Height, WindowState == FormWindowState.Maximized);
@@ -255,7 +264,7 @@ sealed class Sidebar(MainWindow window) : Canvas
         {
             var id = "nav:" + name;
             var r = new Rectangle(pad, y, w, S(42));
-            bool on = window.Current == page;
+            bool on = (window.InClip ? Page.Clips : window.Current) == page;
             float a = Ease(id, on), h = Ease(id + "~", Hot(id));
             var bg = Theme.Mix(Theme.Side, Theme.TextMain, 0.05f * h + 0.08f * a - 0.03f * h * a);
             Theme.Fill(g, bg, r, S(9));

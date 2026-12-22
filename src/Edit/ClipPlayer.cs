@@ -237,8 +237,7 @@ public sealed unsafe class ClipPlayer : IDisposable
     void PlaySound()
     {
         Com.RoInitialize(1);
-        uint task = 0;
-        Win32.AvSetMmThreadCharacteristicsW("Audio", ref task);
+        using var _ = new OnTime("Audio");
         while (!closing)
         {
             bool on; int mine; double from;

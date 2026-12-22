@@ -140,7 +140,13 @@ public sealed unsafe class Gpu : IDisposable
     public void Flush() => ((delegate* unmanaged<nint, void>)Com.Vt(Context)[111])(Context);
 
     /// <summary>0 while the card is fine, otherwise why it was lost.</summary>
+#if SELFTEST
+    /// <summary>Tests can act as if the driver crashed.</summary>
+    public static volatile bool Crashed;
+    public int LostReason => Crashed ? unchecked((int)0x887A0007) : ((delegate* unmanaged<nint, int>)Com.Vt(Device)[39])(Device);
+#else
     public int LostReason => ((delegate* unmanaged<nint, int>)Com.Vt(Device)[39])(Device);
+#endif
 
     /// <summary>Copies a BGRA texture into memory, top row first, no padding.</summary>
     public byte[] ReadPixels(nint texture, out int width, out int height)
@@ -163,6 +169,36 @@ public sealed unsafe class Gpu : IDisposable
             finally { Unmap(staging); }
         }
         finally { Com.Release(ref staging); }
+    }
+
+    // ---- using one again ----
+
+    static readonly Stack<Gpu> idle = [];
+    /// <summary>Something on it got stuck, so nobody else should use it.</summary>
+    public bool Troubled { get; set; }
+
+    /// <summary>
+    /// One that was used before, if there is one. Windows' screen capture leaves something behind in memory for every
+    /// new device it's used with, and Encore runs for weeks.
+    /// </summary>
+    public static Gpu Borrow()
+    {
+        lock (idle)
+            while (idle.TryPop(out var g))
+            {
+                if (g.LostReason == 0) return g;
+                g.Dispose();
+            }
+        return new Gpu();
+    }
+
+    /// <summary>Done with it, and nothing went wrong. After trouble, Dispose it instead: a new one is the better bet.</summary>
+    public void GiveBack()
+    {
+        ((delegate* unmanaged<nint, void>)Com.Vt(Context)[110])(Context);   // ClearState
+        Flush();
+        lock (idle) if (idle.Count < 2 && !Troubled && LostReason == 0) { idle.Push(this); return; }
+        Dispose();
     }
 
     public void Dispose()

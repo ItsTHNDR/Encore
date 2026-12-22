@@ -10,7 +10,10 @@ public sealed class Link : IDisposable
 {
     readonly Ipc.Client client = new();
     readonly System.Windows.Forms.Timer look = new() { Interval = 250 }, later = new() { Interval = 250 };
-    bool asking, dirty, known;
+    bool asking, known;
+    int changes, told;
+    /// <summary>Something was changed here that the running part doesn't know yet. What it says about settings is old news then.</summary>
+    bool Newer => changes != told;
 
     public EngineStatus Status { get; private set; } = new();
     public AppSettings Settings { get; private set; } = AppSettings.Load();
@@ -40,7 +43,11 @@ public sealed class Link : IDisposable
 
     async Task Refresh()
     {
-        if (await client.Send(new() { Do = "settings" }) is { Settings: { } s } a) { Settings = s; Taken = a.Taken ?? []; Alive = known = true; SettingsChanged?.Invoke(); }
+        if (await client.Send(new() { Do = "settings" }) is not { Settings: { } s } a) return;
+        Alive = known = true;
+        if (Newer) return;
+        Settings = s; Taken = a.Taken ?? [];
+        SettingsChanged?.Invoke();
     }
 
     int misses;
@@ -59,7 +66,7 @@ public sealed class Link : IDisposable
             {
                 Status = s;
                 // Changed with a key or from the tray meanwhile
-                if (!dirty && (s.ReplayOn != Settings.ReplayOn || s.MicMuted != Settings.MicMuted) || !was || !known) await Refresh();
+                if (!Newer && (s.ReplayOn != Settings.ReplayOn || s.MicMuted != Settings.MicMuted) || !was || !known) await Refresh();
             }
             Changed?.Invoke();
         }
@@ -78,7 +85,7 @@ public sealed class Link : IDisposable
     {
         change(Settings);
         Settings.Fix();
-        dirty = true;
+        changes++;
         later.Stop(); later.Start();
         SettingsChanged?.Invoke();
     }
@@ -86,8 +93,10 @@ public sealed class Link : IDisposable
     async Task Push()
     {
         var sent = Settings.Copy();
-        dirty = false;
-        if (await client.Send(new() { Do = "use", Settings = sent }, 15_000) is { } a) { Taken = a.Taken ?? []; Changed?.Invoke(); }
+        int upTo = changes;
+        var a = await client.Send(new() { Do = "use", Settings = sent }, 15_000);
+        told = upTo;
+        if (a != null) { Taken = a.Taken ?? []; Changed?.Invoke(); }
         else try { sent.Save(); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { Log.Error("Saving the settings", e); }   // it's not running: it'll read them when it starts
     }
 
@@ -104,7 +113,7 @@ public sealed class Link : IDisposable
     public void Dispose()
     {
         look.Dispose();
-        if (dirty) Task.Run(Push).Wait(3000);
+        if (Newer) Task.Run(Push).Wait(3000);
         later.Dispose();
         client.Dispose();
     }

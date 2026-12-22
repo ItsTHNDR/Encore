@@ -230,8 +230,7 @@ public sealed unsafe class AudioEngine : IDisposable
     void Mix()
     {
         Com.RoInitialize(1);
-        uint task = 0;
-        Win32.AvSetMmThreadCharacteristicsW("Audio", ref task);
+        using var _ = new OnTime("Audio");
         using var timer = new Timer100ns();
         while (!stopping)
         {
@@ -382,8 +381,10 @@ public sealed unsafe class AudioEngine : IDisposable
         e.Encode(pcm, b => { long f = q.Dequeue(); if (f >= 0) sink(track, f, b); });
     }
 
+    int gone;
     public void Dispose()
     {
+        if (Interlocked.Exchange(ref gone, 1) != 0) return;
         stopping = true;
         wake.Set();
         bool a = mixer.Join(2000), b = watcher.Join(6000);

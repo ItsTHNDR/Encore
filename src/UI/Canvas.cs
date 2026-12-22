@@ -37,7 +37,7 @@ public abstract class Canvas : Control
     protected bool Moving { get; private set; }
 
     /// <summary>How much bigger than normal this monitor shows things.</summary>
-    protected float K => DeviceDpi / 96f;
+    protected float K => this.Zoom();
     protected int S(float v) => (int)Math.Round(v * K);
 
     protected Canvas()
@@ -385,9 +385,11 @@ public abstract class Canvas : Control
 
     protected int ButtonWidth(string text, string? glyph = null) => text == "" ? S(36) : WidthOf(text, Theme.Strong) + S(32) + (glyph != null ? S(24) : 0);
 
-    protected void Button(Graphics g, string id, Rectangle r, string text, Action click, Look look = Look.Normal, string? glyph = null, bool enabled = true, string? tip = null, Color? tint = null)
+    /// <param name="drawn">It's on a picture that was made before: only says where it is and what it does.</param>
+    protected void Button(Graphics g, string id, Rectangle r, string text, Action click, Look look = Look.Normal, string? glyph = null, bool enabled = true, string? tip = null, Color? tint = null, bool drawn = false)
     {
         float h = Ease(id + "~", enabled && Hot(id));
+        if (drawn) { if (enabled) Hit(id, r, click, tip); return; }
         bool down = enabled && Held(id);
         var (rest, over, press, fg) = look switch
         {

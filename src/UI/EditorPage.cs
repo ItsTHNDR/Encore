@@ -302,8 +302,9 @@ sealed class EditorPage : ClipCanvas
         Glyph(g, p.Playing ? Glyphs.Pause : Glyphs.Play, Color.White, Rectangle.Round(o));
         Hit("play", Rectangle.Round(o), p.Toggle, p.Playing ? "Pause (Space)" : "Play (Space)");
 
-        Glyph(g, p.Loudness <= 0 ? Glyphs.Mute : Glyphs.Volume, Theme.Text2, new Rectangle(r.Right - S(138), y, S(22), h));
-        Slider(g, "loudness", new Rectangle(r.Right - S(112), y, S(112), h), Math.Sqrt(p.Loudness), v => { p.Loudness = (float)(v * v); Window.Loudness = p.Loudness; });
+        int lw = Math.Clamp(r.Right - mid - S(106) - S(40), S(44), S(112));   // a bit shorter in a small window
+        Glyph(g, p.Loudness <= 0 ? Glyphs.Mute : Glyphs.Volume, Theme.Text2, new Rectangle(r.Right - lw - S(26), y, S(22), h));
+        Slider(g, "loudness", new Rectangle(r.Right - lw, y, lw, h), Math.Sqrt(p.Loudness), v => { p.Loudness = (float)(v * v); Window.Loudness = p.Loudness; });
     }
 
     // ---- timeline ----

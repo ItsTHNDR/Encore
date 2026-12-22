@@ -159,8 +159,11 @@ public sealed unsafe class NvEncoder : IDisposable
 
     static int Check(int status, string what) => status == 0 ? 0 : throw new NativeError(status, "Video encoder: " + what);
 
+    readonly Gpu gpu;
+
     public NvEncoder(Gpu gpu, EncoderConfig config, EncodedFrame onFrame, int inputCount = 4)
     {
+        this.gpu = gpu;
         cfg = config; sink = onFrame;
         // With B-frames or lookahead the encoder sits on this many frames. Asking for one of those would block for good.
         int extra = config.BFrames + config.Lookahead;
@@ -346,7 +349,7 @@ public sealed unsafe class NvEncoder : IDisposable
     {
         closing = true;
         if (!busy.IsAddingCompleted) busy.CompleteAdding();
-        if (reader.IsAlive && !reader.Join(3000)) return;   // stuck inside the driver: leave it alone, touching it now could take the app down
+        if (reader.IsAlive && !reader.Join(3000)) { gpu.Troubled = true; return; }   // stuck inside the driver: leave it alone, touching it now could take the app down
         if (session != 0)
         {
             foreach (var i in inputs)

@@ -16,9 +16,10 @@ static class Program
             case "--engine" or "--startup": return Host.Run(args);
             case "--ui": return UI.MainWindow.Run();
             case "--quit":
-                using (var c = new Ipc.Client()) c.Send(new() { Do = "quit" }).Wait(5000);
-                for (int i = 0; i < 200 && Ipc.EngineRuns(); i++) Thread.Sleep(100);   // a recording may still be finishing
-                return Ipc.EngineRuns() ? 1 : 0;
+                if (Ipc.EngineRuns()) using (var c = new Ipc.Client()) c.Send(new() { Do = "quit" }).Wait(5000);
+                Ipc.CloseWindow();
+                for (int i = 0; i < 200 && (Ipc.EngineRuns() || Ipc.WindowOpen()); i++) Thread.Sleep(100);   // a recording may still be finishing
+                return Ipc.EngineRuns() || Ipc.WindowOpen() ? 1 : 0;
             case "--make-icon" when args.Length > 2:
                 using (var f = File.Create(args[1])) UI.Logo.WriteIco(f, [16, 20, 24, 32, 40, 48, 64, 96, 128, 256]);
                 UI.Logo.Preview(args[2]);
