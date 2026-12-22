@@ -98,43 +98,36 @@ sealed class HomePage(MainWindow window, ClipStore store) : ClipCanvas(window, s
         var length = RecordingEngine.Say(set.ReplayMinutes);
         Badge(g, x, y, Glyphs.Replay, on ? Theme.Accent : Theme.Text3);
         Write(g, "Instant Replay", Theme.Heading, Theme.TextMain, new Rectangle(x + S(54), y - S(1), w - S(110), S(24)));
-        Write(g, on ? $"Always keeping the last {length}" : "Off, nothing is being kept", Theme.Small, Theme.Text2, new Rectangle(x + S(54), y + S(21), w - S(110), S(20)));
+        Write(g, on ? "Keeps what just happened" : "Off, nothing is being kept", Theme.Small, Theme.Text2, new Rectangle(x + S(54), y + S(21), w - S(110), S(20)));
         Toggle(g, "replay", new Rectangle(x, y, w, S(40)), set.ReplayOn, v => Window.Link.Do("replay", v), alive);
 
+        // How much it has only matters until it's full. From then on it slides along, and a save always gets all of it.
         y += S(60);
         double have = on ? s.ReplaySeconds : 0, want = set.ReplayMinutes * 60;
-        var big = Length(Math.Floor(have));
-        int bw = WidthOf(big, Theme.Big);
-        Write(g, big, Theme.Big, on ? Theme.TextMain : Theme.Text3, new Rectangle(x, y, bw + S(8), S(40)));
-        var ready = have >= want - 1.5 && on ? "ready to save" : $"of {Length(want)} ready";
-        Write(g, ready, Theme.Body, Theme.Text2, new Rectangle(x + bw + S(10), y + S(8), w / 2, S(30)));
-        long now = s.MemoryBytes + s.DiskBytes;
-        if (on && have > 8)
-        {
-            // Quiet scenes take less, so this is only what it looks like right now
-            var full = (long)(now * Math.Max(1, want / have));
-            var text = have >= want - 1.5 ? $"{Bytes(now)} of memory" : $"{Bytes(now)}, about {Bytes(full)} when full";
-            if (s.DiskBytes > 0) text = $"{Bytes(s.MemoryBytes)} of memory, {Bytes(s.DiskBytes)} on disk";
-            int room = w - bw - S(10) - WidthOf(ready, Theme.Body) - S(14);
-            if (WidthOf(text, Theme.Small) > room) text = Bytes(now);
-            if (WidthOf(text, Theme.Small) <= room) Write(g, text, Theme.Small, Theme.Text3, new Rectangle(x + w - room, y + S(9), room, S(28)), Theme.Right);
-        }
-        y += S(46);
-        Theme.Fill(g, Theme.Track, new RectangleF(x, y, w, S(5)), S(3));
-        if (have > 0) Theme.Fill(g, Theme.Accent, new RectangleF(x, y, Math.Max(S(5), (float)(w * Math.Min(1, have / want))), S(5)), S(3));
+        int bw = WidthOf(length, Theme.Big), room = w - bw - S(10);
+        Write(g, length, Theme.Big, on ? Theme.TextMain : Theme.Text3, new Rectangle(x, y, bw + S(8), S(40)));
+        var note = !on ? "" : have < want - 1.5 ? $"{Length(Math.Floor(have))} so far" : "up to the moment you save";
+        if (WidthOf(note, Theme.Body) <= room) Write(g, note, Theme.Body, Theme.Text2, new Rectangle(x + bw + S(10), y + S(8), room, S(30)));
 
-        y += S(18);
+        y += S(44);
         int at = Array.FindLastIndex(Stops, v => v <= set.ReplayMinutes + 0.01);
-        Write(g, "How far back", Theme.Small, Theme.Text2, new Rectangle(x, y, S(90), S(28)));
-        int vw = WidthOf("15 seconds", Theme.SmallStrong);
-        Slider(g, "minutes", new Rectangle(x + S(92), y, w - S(100) - vw, S(28)), Math.Max(0, at) / (double)(Stops.Length - 1),
+        Slider(g, "minutes", new Rectangle(x - S(8), y, w + S(16), S(28)), Math.Max(0, at) / (double)(Stops.Length - 1),
             v => { var m = Stops[(int)Math.Round(v * (Stops.Length - 1))]; if (m != Window.Link.Settings.ReplayMinutes) Window.Link.Set(a => a.ReplayMinutes = m); });
-        Write(g, length, Theme.SmallStrong, Theme.TextMain, new Rectangle(x + w - vw, y, vw, S(28)), Theme.Right);
+        if (on && have > 8) Write(g, Takes(s, want / have), Theme.Small, Theme.Text3, new Rectangle(x, y + S(30), w, S(20)));
 
         int by = r.Bottom - S(20) - S(38);
         var label = s.Saving > 0 ? "Saving..." : $"Save the last {length}";
-        Button(g, "save", new Rectangle(x, by, Math.Max(S(170), ButtonWidth(label, "x")), S(38)), label, () => Window.Link.Do("save"), Look.Primary, Glyphs.Save, on && have > 0.5);
-        KeyCaps(g, KeyCombo.For(set, Command.SaveReplay).ToString(), x + w, by + S(7), S(24), right: true);
+        int sw = Math.Max(S(170), ButtonWidth(label, "x"));
+        Button(g, "save", new Rectangle(x, by, sw, S(38)), label, () => Window.Link.Do("save"), Look.Primary, Glyphs.Save, on && have > 0.5);
+        KeyCaps(g, KeyCombo.For(set, Command.SaveReplay).ToString(), x + w, by + S(7), S(24), right: true, room: w - sw - S(10));
+    }
+
+    /// <summary>What it takes once it's full, going by the last minutes. Rounded, so it doesn't change all the time.</summary>
+    static string Takes(EngineStatus s, double more)
+    {
+        static string Round(double b) => b < 1e8 ? $"{Math.Max(1, Math.Round(b / 1e7)) * 10} MB" : b < 9.75e8 ? $"{Math.Round(b / 5e7) * 50} MB" : $"{b / 1e9:0.0} GB";
+        double all = (s.MemoryBytes + s.DiskBytes) * more, memory = s.MemoryLimit > 0 ? Math.Min(all, s.MemoryLimit) : all;
+        return $"About {Round(memory)} of memory" + (all - memory > 5e7 ? $" and {Round(all - memory)} on disk" : "");
     }
 
     void Recorder(Graphics g, Rectangle r, EngineStatus s, AppSettings set, bool alive)
@@ -156,11 +149,11 @@ sealed class HomePage(MainWindow window, ClipStore store) : ClipCanvas(window, s
 
         int by = r.Bottom - S(20) - S(38);
         string start = on ? "Stop and save" : "Start recording", pause = s.Paused ? "Resume" : "Pause";
-        int sw = Math.Max(S(150), ButtonWidth(start, "x"));
+        int sw = Math.Max(S(150), ButtonWidth(start, "x")), pw = on ? ButtonWidth(pause, "x") + S(10) : 0;
         Button(g, "record", new Rectangle(x, by, sw, S(38)), start, () => Window.Link.Do("record"), on ? Look.Normal : Look.Red, on ? Glyphs.Stop : Glyphs.Record, alive, tint: on ? Theme.Red : null);
-        if (on) Button(g, "pause", new Rectangle(x + sw + S(10), by, ButtonWidth(pause, "x"), S(38)), pause, () => Window.Link.Do("pause"), Look.Normal, s.Paused ? Glyphs.Play : Glyphs.Pause,
+        if (on) Button(g, "pause", new Rectangle(x + sw + S(10), by, pw - S(10), S(38)), pause, () => Window.Link.Do("pause"), Look.Normal, s.Paused ? Glyphs.Play : Glyphs.Pause,
             tip: KeyCombo.For(set, Command.Pause) is { Empty: false } k ? $"{pause}: {k}" : null);
-        KeyCaps(g, KeyCombo.For(set, on && s.Paused ? Command.Pause : Command.Record).ToString(), x + w, by + S(7), S(24), right: true);
+        KeyCaps(g, KeyCombo.For(set, on && s.Paused ? Command.Pause : Command.Record).ToString(), x + w, by + S(7), S(24), right: true, room: w - sw - pw - S(10));
     }
 
     void Mic(Graphics g, Rectangle r, EngineStatus s, AppSettings set, bool alive)
@@ -195,7 +188,7 @@ sealed class HomePage(MainWindow window, ClipStore store) : ClipCanvas(window, s
         Badge(g, x, y, Glyphs.Camera, Theme.Accent);
         var key = KeyCombo.For(set, Command.Screenshot).ToString();
         int kw = key == "" || r.Width <= S(400) ? 0 : KeyCaps(g, key, r.Right - S(20) - bw - S(12), r.Y + (r.Height - S(24)) / 2, S(24), right: true) + S(12);
-        int tw = r.Width - S(74) - S(20) - bw - kw - S(12);
+        int tw = r.Width - S(74) - S(20) - bw - kw - S(6);
         Write(g, "Screenshot", Theme.Strong, Theme.TextMain, new Rectangle(x + S(54), y + S(1), tw, S(22)));
         Write(g, "The monitor your mouse is on", Theme.Small, Theme.Text2, new Rectangle(x + S(54), y + S(20), tw, S(19)));
         Button(g, "shot", new Rectangle(r.Right - S(20) - bw, r.Y + (r.Height - S(36)) / 2, bw, S(36)), "Take", TakeShot, enabled: alive);

@@ -67,16 +67,20 @@ public abstract class ClipCanvas(MainWindow window, ClipStore store) : Canvas
         if (stillPixels > 20_000_000) DropStills();   // more than twice a 4K screen
         var b = new Bitmap(size.Width, size.Height, System.Drawing.Imaging.PixelFormat.Format32bppRgb);
         b.SetResolution(to.DpiX, to.DpiY);
-        using (var g = Graphics.FromImage(b))
+        var r = new Rectangle(Point.Empty, size);
+        // Straight onto a bitmap, Windows blends the edges of text with black. So it's drawn on the side and copied.
+        using (var sheet = BufferedGraphicsManager.Current.Allocate(to, r))
         {
+            var g = sheet.Graphics;
             g.Clear(Back);
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.PixelOffsetMode = PixelOffsetMode.HighQuality;
-            var r = new Rectangle(Point.Empty, size);
             DrawCard(g, r, c, 0);
             int y = r.Width * 9 / 16 + S(14);
             Glyph(g, Glyphs.Folder, Theme.Text2, new Rectangle(r.Right - S(76), y, S(34), S(34)));
             Glyph(g, Glyphs.More, Theme.Text2, new Rectangle(r.Right - S(42), y, S(34), S(34)));
+            using var picture = Graphics.FromImage(b);
+            sheet.Render(picture);
         }
         stills[c.Path] = (of, b);
         stillPixels += size.Width * size.Height;

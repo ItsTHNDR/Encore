@@ -246,7 +246,7 @@ sealed class Sidebar(MainWindow window) : Canvas
     public void Fresh()
     {
         var s = window.Link.Status;
-        var now = $"{window.Link.Alive} {s.Problem} {s.ReplayOn} {(int)Math.Round(s.ReplaySeconds)} {s.Recording} {s.Paused} {(int)Math.Round(s.RecordedSeconds)}";
+        var now = $"{window.Link.Alive} {s.Problem} {s.ReplayOn} {s.Recording} {s.Paused} {(int)Math.Round(s.RecordedSeconds)}";
         if (now == had) return;
         had = now;
         Invalidate();
@@ -281,7 +281,7 @@ sealed class Sidebar(MainWindow window) : Canvas
         if (!alive) lines.Add((Theme.Red, "Not running", "Nothing is recorded"));
         else
         {
-            lines.Add(s.Problem != null ? (Theme.Warning, "Instant Replay", "Has a problem") : s.ReplayOn ? (Theme.Good, "Instant Replay", $"{RecordingEngine.Short(s.ReplaySeconds)} ready") : (Theme.Text3, "Instant Replay", "Off"));
+            lines.Add(s.Problem != null ? (Theme.Warning, "Instant Replay", "Has a problem") : s.ReplayOn ? (Theme.Good, "Instant Replay", "On") : (Theme.Text3, "Instant Replay", "Off"));
             if (s.Recording) lines.Add(s.Paused ? (Theme.Warning, "Recorder", $"Paused at {ClipCanvas.Length(s.RecordedSeconds)}") : (Theme.Red, "Recorder", ClipCanvas.Length(s.RecordedSeconds)));
         }
         int each = S(42), height = each * lines.Count + S(14);

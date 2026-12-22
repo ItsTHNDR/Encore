@@ -10,7 +10,7 @@
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
     <AssemblyName>Encore</AssemblyName>
     <RootNamespace>Encore</RootNamespace>
-    <Version>0.1.0</Version>
+    <Version>0.1.1</Version>
     <Product>Encore</Product>
     <Description>Encore</Description>
     <!-- No designer: controls are built in code, so designer serialization hints don't apply -->

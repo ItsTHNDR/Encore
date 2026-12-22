@@ -491,11 +491,12 @@ public abstract class Canvas : Control
         m.Show(this, at);
     }
 
-    /// <summary>Keys drawn like keys. Returns the width.</summary>
-    protected int KeyCaps(Graphics g, string combo, int x, int y, int height, bool right = false, Color? face = null, Color? ink = null)
+    /// <summary>Keys drawn like keys. Returns the width, or 0 if they don't fit in the room there is.</summary>
+    protected int KeyCaps(Graphics g, string combo, int x, int y, int height, bool right = false, Color? face = null, Color? ink = null, int room = int.MaxValue)
     {
         var keys = combo == "" ? ["not set"] : combo.EndsWith("++") ? [.. combo[..^2].Split('+'), "+"] : combo.Split('+');
         int gap = S(4), total = keys.Sum(k => WidthOf(k, Theme.SmallStrong) + S(14)) + gap * (keys.Length - 1);
+        if (total > room) return 0;
         if (right) x -= total;
         foreach (var k in keys)
         {

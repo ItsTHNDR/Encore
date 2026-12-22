@@ -120,7 +120,7 @@ public sealed class Host : ApplicationContext
         var now = s.Recording ? s.Paused ? Logo.Look.Paused : Logo.Look.Recording : s.ReplayOn ? Logo.Look.Normal : Logo.Look.Off;
         if (now != look) { look = now; tray.Icon = Logo.Icon(now); }
         string text = s.Recording ? $"Encore: {(s.Paused ? "paused" : "recording")} {RecordingEngine.Short(s.RecordedSeconds)}"
-            : s.ReplayOn ? $"Encore: last {RecordingEngine.Short(s.ReplaySeconds)} ready" : "Encore: Instant Replay is off";
+            : s.ReplayOn ? $"Encore: keeping the last {RecordingEngine.Say(settings.ReplayMinutes)}" : "Encore: Instant Replay is off";
         if (s.Problem != null) text = "Encore: " + s.Problem;
         if (text.Length > 120) text = text[..120];
         if (tray.Text != text) tray.Text = text;

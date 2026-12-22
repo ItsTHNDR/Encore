@@ -19,6 +19,8 @@ public sealed class EngineStatus
     public double ReplayLimit { get; set; }
     public long MemoryBytes { get; set; }
     public long DiskBytes { get; set; }
+    /// <summary>What doesn't fit in this much memory goes to disk.</summary>
+    public long MemoryLimit { get; set; }
     public bool Recording { get; set; }
     public bool Paused { get; set; }
     public double RecordedSeconds { get; set; }
@@ -590,7 +592,7 @@ public sealed class RecordingEngine : IDisposable
         {
             ReplayOn = s.ReplayOn, ReplayLimit = s.ReplayMinutes * 60,
             ReplaySeconds = s.ReplayOn && newest > oldest ? Math.Min((newest - oldest) / 1e7, s.ReplayMinutes * 60) : 0,
-            MemoryBytes = memory.InMemory, DiskBytes = memory.OnDisk,
+            MemoryBytes = memory.InMemory, DiskBytes = memory.OnDisk, MemoryLimit = memory.Limit,
             Recording = rec is { Stopping: false }, Paused = rec?.Paused ?? false, RecordedSeconds = (rec?.Length ?? 0) / 1e7,
             RecordedBytes = channels.Sum(c => c.File?.Bytes ?? 0),
             MicOn = s.Mic, MicMuted = s.MicMuted, MicLevel = a?.Levels[AudioEngine.Mic] ?? 0, MicName = a?.MicName, MicProblem = a?.MicProblem,
