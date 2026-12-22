@@ -81,7 +81,9 @@ public sealed class Host : ApplicationContext
 
         SystemEvents.DisplaySettingsChanged += (_, _) => engine.DisplaysChanged();
         SystemEvents.PowerModeChanged += (_, e) => { Log.Write($"Power: {e.Mode}"); if (e.Mode == PowerModes.Resume) engine.DisplaysChanged(); };
-        SystemEvents.SessionEnding += (_, _) => { Log.Write("Windows is closing"); Close(); };
+        SystemEvents.SessionSwitch += (_, e) => { if (e.Reason is SessionSwitchReason.SessionLock or SessionSwitchReason.SessionUnlock) { Log.Write(e.Reason == SessionSwitchReason.SessionLock ? "Locked" : "Unlocked"); engine.Locked = e.Reason == SessionSwitchReason.SessionLock; } };
+        // Only once it's certain. A shutdown can still be called off after Windows asked everyone, and then Encore has to be running.
+        SystemEvents.SessionEnded += (_, _) => { Log.Write("Windows is closing"); Close(); };
         server = new Ipc.Server(Handle, () => ui.BeginInvoke(() => keys.Enable(true, settings)));
 
         int g = Array.IndexOf(args, "--guard-is");
@@ -99,6 +101,13 @@ public sealed class Host : ApplicationContext
     {
         // No beat while the engine is stuck: the guard then starts everything over
         if (Clock.Now - engine.LastRound < 20 * Clock.Second) heart.Beats++;
+        if (!quitting && engine.Hopeless)
+        {
+            Log.Write("The picture doesn't come back, starting over");
+            engine.StopRecording().Wait(10_000);
+            tray.Visible = false;
+            Environment.Exit(3);   // the guard starts a new one
+        }
         if (beats++ % 10 == 0 && !quitting && guard is not { HasExited: false }) { guard?.Dispose(); guard = Guard.Hire(); }
         if (beats == 20) Win32.TrimMemory();   // what starting up needed isn't needed again
         Label();

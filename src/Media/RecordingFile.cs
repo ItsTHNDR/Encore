@@ -38,6 +38,8 @@ public sealed unsafe class RecordingFile : IDisposable
     bool holding;
     long videoAt;           // where the next frame goes on the file's timeline
     long soundUntil = long.MinValue;
+    // Sound whose place isn't known yet. After a pause or a hiccup that depends on when the picture is back.
+    readonly Queue<(int Line, long Time, byte[] Data)> waiting = [];
 
     // The second being collected
     sealed class Part { public readonly List<(Packet P, byte[]? Sound, int Size, int Duration, bool Key)> Items = []; public long Start; public int Bytes; }
@@ -78,12 +80,16 @@ public sealed unsafe class RecordingFile : IDisposable
 
     public void Sound(int track, long time, byte[] data)
     {
+        lock (gate) if (time > stopAt || (time >= pausedAt && time < resumedAt)) { Volatile.Write(ref soundUntil, Math.Max(soundUntil, time)); return; }
         if (!queue.IsAddingCompleted) try { queue.Add((new Packet(null!, 0, data.Length, time, track, true, null), data)); } catch (InvalidOperationException) { }
     }
 
     public void Pause(long time) { lock (gate) { pausedAt = time; resumedAt = long.MaxValue; } }
     /// <summary>The caller also asks the camera for a full picture, since video can only continue from one.</summary>
     public void Resume(long time) { lock (gate) { resumedAt = time; pauses.Add((pausedAt, time)); } }
+
+    /// <summary>Nothing from this moment on belongs in here.</summary>
+    public void EndAt(long time) { lock (gate) stopAt = Math.Min(stopAt, time); }
 
     void Run()
     {
@@ -100,8 +106,12 @@ public sealed unsafe class RecordingFile : IDisposable
                 catch (Exception e) { Failed = e; Log.Error("Recording", e); }
             }
         }
-        finally { if (holding) { held.Block.Release(); holding = false; } }
+        finally { if (!finishing) Drop(); }
     }
+
+    volatile bool finishing;
+
+    void Drop() { if (holding) { held.Block.Release(); holding = false; } }
 
     void Open(long start)
     {
@@ -139,7 +149,7 @@ public sealed unsafe class RecordingFile : IDisposable
         if (holding)
         {
             long gap = p.Time - held.Time;
-            bool cut = p.Key && (gap > ClipBuilder.LongestFreeze || PausedBetween(held.Time, p.Time));
+            bool cut = p.Key && (PausedBetween(held.Time, p.Time) || ClipBuilder.Slept(gap, Heard(held.Time, p.Time)));
             long step = cut ? 1 : Math.Max(1, (gap * format.Fps + Clock.Second / 2) / Clock.Second);
             Settle((int)step);
             if (cut)
@@ -149,6 +159,7 @@ public sealed unsafe class RecordingFile : IDisposable
             }
         }
         held = p; holding = true;
+        Place(p.Time);
         if (parts[0].Items.Count >= format.Fps) Flush();
     }
 
@@ -167,19 +178,32 @@ public sealed unsafe class RecordingFile : IDisposable
 
     void AddSound(in Packet p, byte[] data)
     {
-        soundUntil = Math.Max(soundUntil, p.Time);
-        if (file == null) return;
         int i = Array.IndexOf(soundTracks, p.Track);
-        if (i < 0) return;
+        if (i >= 0) waiting.Enqueue((i, p.Time, data));
+        if (file != null) Place(held.Time);
+        else if (waiting.Count > 1000) waiting.Dequeue();   // no picture yet, so nothing it could go with
+        Volatile.Write(ref soundUntil, Math.Max(soundUntil, p.Time));
+    }
+
+    /// <summary>How much sound there is from a stretch of time that's still waiting for the picture.</summary>
+    long Heard(long from, long to) => waiting.Count(s => s.Line == 0 && s.Time >= from && s.Time < to) * Clock.FromSamples(AacEncoder.Frame);
+
+    /// <summary>The picture is known up to this moment, so sound from before it can go in.</summary>
+    void Place(long until)
+    {
         long half = Clock.FromSamples(AacEncoder.Frame / 2), whole = Clock.FromSamples(AacEncoder.Frame);
-        ref int k = ref pieceOf[i];
-        while (k < pieces.Count - 1 && p.Time + half >= pieces[k].To) k++;
-        var piece = pieces[k];
-        if (p.Time + whole <= piece.From || p.Time >= piece.To || p.Time >= stopAt) return;
-        int gap = lines[i].Fit(p.Time, piece.From, piece.At);
-        if (gap < 0) return;
-        for (int j = 0; j < gap; j++) Put(i, AacEncoder.Silence);
-        Put(i, data);
+        while (waiting.TryPeek(out var s) && s.Time < until)
+        {
+            waiting.Dequeue();
+            ref int k = ref pieceOf[s.Line];
+            while (k < pieces.Count - 1 && s.Time + half >= pieces[k].To) k++;
+            var piece = pieces[k];
+            if (s.Time + whole <= piece.From || s.Time >= piece.To) continue;
+            int gap = lines[s.Line].Fit(s.Time, piece.From, piece.At);
+            if (gap < 0) continue;
+            for (int j = 0; j < gap; j++) Put(s.Line, AacEncoder.Silence);
+            Put(s.Line, s.Data);
+        }
     }
 
     void Put(int line, byte[] data)
@@ -264,8 +288,9 @@ public sealed unsafe class RecordingFile : IDisposable
     /// </summary>
     public string? Finish(long time)
     {
-        lock (gate) stopAt = Math.Min(stopAt, time);
-        for (int i = 0; i < 100 && Volatile.Read(ref soundUntil) < Math.Min(time, pausedAt) && Failed == null && soundTracks.Length > 0; i++) Thread.Sleep(20);
+        lock (gate) { stopAt = Math.Min(stopAt, time); time = Math.Min(stopAt, pausedAt); }
+        for (int i = 0; i < 100 && Volatile.Read(ref soundUntil) < time && Failed == null && soundTracks.Length > 0; i++) Thread.Sleep(20);
+        finishing = true;
         queue.CompleteAdding();
         writer.Join();
         if (file == null) return null;
@@ -273,7 +298,15 @@ public sealed unsafe class RecordingFile : IDisposable
         {
             if (Failed == null)
             {
-                if (holding) { Settle(1); }
+                if (holding)
+                {
+                    // If the picture stopped before the sound did, the last frame stays until the end
+                    long left = time - held.Time;
+                    int frames = left <= 0 || ClipBuilder.Slept(left, Heard(held.Time, time)) ? 1 : (int)Math.Max(1, (left * format.Fps + Clock.Second / 2) / Clock.Second);
+                    pieces[^1] = pieces[^1] with { To = held.Time + frames * OneFrame };
+                    Settle(frames);
+                    Place(long.MaxValue);
+                }
                 for (int i = 0; i < lines.Count; i++) for (int n = lines[i].Needed(videoAt) - lines[i].Track.Table.Count; n > 0; n--) Put(i, AacEncoder.Silence);
                 Flush();
             }
@@ -281,6 +314,7 @@ public sealed unsafe class RecordingFile : IDisposable
         }
         finally
         {
+            Drop();
             foreach (var p in parts) { foreach (var x in p.Items) if (x.Sound == null) x.P.Block.Release(); p.Items.Clear(); }
             file.Dispose();
         }
@@ -322,5 +356,13 @@ public sealed unsafe class RecordingFile : IDisposable
         return target;
     }
 
-    public void Dispose() { if (!queue.IsAddingCompleted) queue.CompleteAdding(); }
+    /// <summary>Lets go of it without finishing. What's written so far stays, for Recover.</summary>
+    public void Dispose()
+    {
+        if (finishing) return;
+        queue.CompleteAdding();
+        writer.Join();
+        foreach (var p in parts) { foreach (var x in p.Items) if (x.Sound == null) x.P.Block.Release(); p.Items.Clear(); }
+        file?.Dispose();
+    }
 }

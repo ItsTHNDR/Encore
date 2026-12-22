@@ -29,6 +29,11 @@ public static unsafe class Monitors
         return !same;
     }
 
+#if SELFTEST
+    /// <summary>Pretend this one was unplugged.</summary>
+    public static volatile int Hidden;
+#endif
+
     /// <summary>All screens in use, the main one first.</summary>
     public static List<MonitorInfo> All()
     {
@@ -46,6 +51,9 @@ public static unsafe class Monitors
             list.Add(new MonitorInfo(h, mi.Device, names.GetValueOrDefault(mi.Device, "Monitor"), mi.Monitor, (mi.Flags & 1) != 0, w, ht, hz));
             return true;
         }, 0);
+#if SELFTEST
+        if (Hidden != 0) { list.RemoveAll(m => m.Number == Hidden); if (list.Count > 0 && !list.Any(m => m.Primary)) list[0] = list[0] with { Primary = true }; }
+#endif
         return [.. list.OrderByDescending(m => m.Primary).ThenBy(m => m.Number)];
     }
 

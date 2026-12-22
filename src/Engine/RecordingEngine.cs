@@ -51,6 +51,7 @@ public sealed class RecordingEngine : IDisposable
         public volatile bool WantFile;
         public readonly List<RecordingFile> Older = [];
         public int StartedPipelines;
+        public long Missing;   // since when its monitor is gone, 0 while it's there
 
         readonly object writing = new();
 
@@ -67,7 +68,7 @@ public sealed class RecordingEngine : IDisposable
             if (WantFile && key && (File == null || !File.Format.Same(format)))
             {
                 // First frame, or the picture's size changed: a file can't change size, so carry on in a new one
-                if (File is { } old) lock (Older) Older.Add(old);
+                if (File is { } old) { old.EndAt(time); lock (Older) Older.Add(old); }
                 File = engine.NewRecording(this, format);
             }
             File?.Video(p);
@@ -82,6 +83,7 @@ public sealed class RecordingEngine : IDisposable
         public long Start = Clock.Now, PausedAt = long.MinValue, PausedTotal;
         public string App = Library.DesktopFolder;
         public bool Stopping;
+        public readonly List<string> Done = [];   // files that had to end earlier
         public bool Paused => PausedAt != long.MinValue;
         public long Length => (Paused ? PausedAt : Clock.Now) - Start - PausedTotal;
     }
@@ -105,10 +107,10 @@ public sealed class RecordingEngine : IDisposable
     /// <summary>Raised on a background thread.</summary>
     public event Action<Notice>? Notify;
 
-    public RecordingEngine(AppSettings s)
+    public RecordingEngine(AppSettings s, long memoryLimit = 0)
     {
         settings = s;
-        memory = new ReplayMemory(ReplayMemory.DefaultLimit(), System.IO.Path.Combine(System.IO.Path.GetTempPath(), Paths.Scratch ? "EncoreTest" : "Encore"));
+        memory = new ReplayMemory(memoryLimit > 0 ? memoryLimit : ReplayMemory.DefaultLimit(), System.IO.Path.Combine(System.IO.Path.GetTempPath(), Paths.Scratch ? "EncoreTest" : "Encore"));
         sound = new PacketBuffer(memory);
         Monitors.Refresh();
         lock (gate) Arrange();
@@ -119,18 +121,29 @@ public sealed class RecordingEngine : IDisposable
     // ---- what should be running ----
 
     bool Needed => settings.ReplayOn || session != null;
+    const long Grace = 20 * Clock.Second;
 
     /// <summary>Starts and stops filming so it matches the settings and the monitors that exist. Hold the lock.</summary>
     void Arrange()
     {
         var s = settings;
         Interlocked.Exchange(ref keep, s.ReplayOn ? (long)(s.ReplayMinutes * 60 * Clock.Second) : 5 * Clock.Second);
-        var want = Needed ? Monitors.Current.Where(m => m.Primary || s.OtherMonitors).ToList() : [];
-        var next = new List<Channel>();
-        foreach (var m in want)
+        var there = Monitors.Current;
+        long now = Clock.Now;
+
+        // A monitor that just vanished is often back in a moment (another resolution, the driver starting over, a loose
+        // plug), so for a while everything stays as if it was still there, and nothing it filmed is lost.
+        foreach (var c in channels)
+            if (there.All(m => m.Device != c.Device)) { if (c.Missing == 0) c.Missing = now; }
+            else if (c.Missing != 0) { c.Missing = 0; c.Pipeline?.Retry(); }
+        var next = channels.Where(c => Needed && c.Missing != 0 && now - c.Missing < Grace && (c.Main || s.OtherMonitors)).ToList();
+        bool mainIsAway = next.Any(c => c.Main);
+        foreach (var m in there)
         {
-            var c = channels.FirstOrDefault(x => x.Device == m.Device && x.Main == m.Primary) ?? new Channel(this, m.Device, m.Primary, memory);
-            var v = (m.Primary ? s.Main : s.Others).With(s.Cursor);
+            bool main = m.Primary && !mainIsAway;
+            if (!Needed || !main && !s.OtherMonitors) continue;
+            var c = channels.FirstOrDefault(x => x.Device == m.Device && x.Main == main) ?? new Channel(this, m.Device, main, memory);
+            var v = (main ? s.Main : s.Others).With(s.Cursor);
             if (c.Pipeline == null || c.Pipeline.Settings != v)
             {
                 c.Pipeline?.Dispose();
@@ -141,7 +154,7 @@ public sealed class RecordingEngine : IDisposable
             next.Add(c);
         }
         var gone = channels.Except(next).ToArray();
-        channels = [.. next];
+        channels = [.. next.OrderByDescending(c => c.Main)];
         foreach (var c in gone)
         {
             c.Pipeline?.Dispose();
@@ -162,7 +175,11 @@ public sealed class RecordingEngine : IDisposable
             if (audio != null && audio != me) return;   // one that was given up on
             long time = Clock.FromSamples(frame * AacEncoder.Frame);
             sound.Add(data, time, track);
-            foreach (var c in channels) c.File?.Sound(track, time, data);
+            foreach (var c in channels)
+            {
+                c.File?.Sound(track, time, data);
+                if (c.Older.Count > 0) lock (c.Older) foreach (var f in c.Older) f.Sound(track, time, data);   // still waiting for its last bit
+            }
         }) { MicMuted = settings.MicMuted };
         return me;
     }
@@ -184,6 +201,33 @@ public sealed class RecordingEngine : IDisposable
     /// <summary>Monitors were plugged in, unplugged or changed: look right away instead of at the next round.</summary>
     public void DisplaysChanged() => nudge.Set();
 
+    volatile bool locked;
+    /// <summary>While the PC is locked Windows may not show us the screen. That's no reason for an alarm.</summary>
+    public bool Locked
+    {
+        set
+        {
+            locked = value;
+            if (!value) { unlockedAt = Clock.Now; foreach (var c in channels) c.Pipeline?.Retry(); nudge.Set(); }
+        }
+    }
+    long unlockedAt, everFilmed;
+
+    /// <summary>
+    /// The picture was there and has been gone for a minute, however often it was tried again. A graphics driver update
+    /// does that: a program that was already running can't use the new driver. Only starting over helps.
+    /// </summary>
+    public bool Hopeless
+    {
+        get
+        {
+            var c = channels.FirstOrDefault(c => c.Main);
+            if (c?.Pipeline is not { } p || locked || Clock.Now - unlockedAt < 60 * Clock.Second) return false;
+            if (p.Frames > 0) everFilmed = 1;
+            return everFilmed != 0 && Clock.Now - p.LastFrame > 60 * Clock.Second && Monitors.Current.Any(m => m.Device == c.Device);
+        }
+    }
+
     /// <summary>When the once-a-second check last ran. If this gets old, the whole engine is stuck.</summary>
     public long LastRound => Interlocked.Read(ref lastRound);
 
@@ -203,6 +247,7 @@ public sealed class RecordingEngine : IDisposable
                     lock (gate) Arrange();
                 }
                 long now = Clock.Now;
+                if (channels.Any(c => c.Missing != 0 && now - c.Missing > Grace)) lock (gate) Arrange();
                 if (now - lastTrim > 5 * Clock.Second) { sound.TrimBefore(now - Interlocked.Read(ref keep) - 4 * Clock.Second); lastTrim = now; }
 
                 lock (gate)
@@ -215,7 +260,7 @@ public sealed class RecordingEngine : IDisposable
                         audio = NewAudio();
                     }
                     foreach (var c in channels)
-                        if (c.Pipeline is { } p && now - p.LastFrame > 12 * Clock.Second && p.Problem == null)
+                        if (c.Pipeline is { Stuck: true } p)
                         {
                             Log.Write($"Video {c.Device} is stuck, starting it again");
                             Task.Run(p.Dispose);
@@ -253,8 +298,8 @@ public sealed class RecordingEngine : IDisposable
         get
         {
             foreach (var c in channels)
-                if (c.Pipeline is { } p && Clock.Now - p.LastFrame > 15 * Clock.Second) return p.Problem ?? "The picture isn't coming in";
-            if (memory.DiskProblem && memory.InMemory > memory.Limit) return "No room on the drive for a long replay";
+                if (c.Pipeline is { } p && c.Missing == 0 && !locked && Clock.Now - Math.Max(p.LastFrame, unlockedAt) > 15 * Clock.Second) return p.Problem ?? "The picture isn't coming in";
+            if (memory.DiskProblem) return "The drive is full, so the replay is shorter than it should be";
             return null;
         }
     }
@@ -292,7 +337,7 @@ public sealed class RecordingEngine : IDisposable
                     {
                         var id = tracker.Decide(c.Device, video[0].Time, to, false);
                         if (c.Main || app == "") app = id.Name;
-                        foreach (var (tracks, _, _) in ClipBuilder.Build(video, audio, Sounds(s)))
+                        foreach (var (tracks, _, _) in ClipBuilder.Build(video, audio, Sounds(s), to))
                         {
                             if (tracks[0].Seconds < 0.5 && files.Count > 0) continue;
                             var path = s.NewFile(ClipKind.Replay, id.Name, when, c.Main ? null : Monitors.Current.FirstOrDefault(m => m.Device == c.Device)?.Number ?? 2);
@@ -397,6 +442,7 @@ public sealed class RecordingEngine : IDisposable
                 foreach (var (c, list) in work) files.AddRange(Finish(c, list, to, s));
                 foreach (var c in all) c.File = null;
                 lock (gate) { session = null; Arrange(); }
+                lock (s.Done) files.AddRange(s.Done);
                 if (files.Count == 0) Tell(new(NoticeKind.Problem, "Nothing was recorded", ""));
                 else Tell(new(NoticeKind.RecordingSaved, "Recording saved", $"{Short(s.Length / 1e7 - (Clock.Now - to) / 1e7)} \u00b7 {Path.GetFileName(Path.GetDirectoryName(files[0]))}", files[0]));
             }
@@ -424,7 +470,8 @@ public sealed class RecordingEngine : IDisposable
         Log.Write($"Recording of {c.Device} ends: {why}");
         c.WantFile = false;
         var list = TakeFiles(c);
-        Task.Run(() => { try { Finish(c, list, to, s ?? new Session()); } catch (Exception e) { Log.Error("Finishing the recording", e); } });
+        s ??= new Session();
+        Task.Run(() => { try { var l = Finish(c, list, to, s); lock (s.Done) s.Done.AddRange(l); } catch (Exception e) { Log.Error("Finishing the recording", e); } });
     }
 
     List<string> Finish(Channel c, List<RecordingFile> list, long to, Session s)

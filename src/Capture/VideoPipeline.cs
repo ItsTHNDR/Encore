@@ -38,14 +38,17 @@ public sealed unsafe class VideoPipeline : IDisposable
     readonly IVideoSink sink;
     readonly Thread thread;
     readonly ManualResetEvent stop = new(false);
+    readonly AutoResetEvent retry = new(false);
     volatile bool wantKey;
-    long lastFrame = Clock.Now;
+    long lastFrame = Clock.Now, lastTry = Clock.Now;
 
     public string Device { get; }
     public VideoSettings Settings => settings;
     public VideoFormat? Format { get; private set; }
     /// <summary>When the last frame was finished. If this gets old, the picture is stuck.</summary>
     public long LastFrame => Interlocked.Read(ref lastFrame);
+    /// <summary>It hangs: no frames, and it isn't trying again either.</summary>
+    public bool Stuck => Clock.Now - LastFrame > 12 * Clock.Second && Clock.Now - Interlocked.Read(ref lastTry) > 12 * Clock.Second;
     public long Frames { get; private set; }
     public long Skipped { get; private set; }
     public int Restarts { get; private set; }
@@ -59,6 +62,9 @@ public sealed unsafe class VideoPipeline : IDisposable
         thread.Start();
     }
 
+    /// <summary>If it's waiting to try again: now is a good moment.</summary>
+    public void Retry() => retry.Set();
+
     /// <summary>Makes the next frame a full picture, so a recording can begin there.</summary>
     public void RequestKey() => wantKey = true;
 
@@ -71,11 +77,8 @@ public sealed unsafe class VideoPipeline : IDisposable
         while (!stop.WaitOne(0))
         {
             long began = Clock.Now;
-            try
-            {
-                Film();
-                Problem = null;
-            }
+            Interlocked.Exchange(ref lastTry, began);
+            try { Film(); }
             catch (Exception e)
             {
                 Problem = e is NativeError n && Dxgi.IsDeviceLost(n.Code) ? "The graphics driver restarted" : e.Message;
@@ -84,14 +87,14 @@ public sealed unsafe class VideoPipeline : IDisposable
             if (stop.WaitOne(0)) break;
             Restarts++;
             wait = Clock.Now - began > 30 * Clock.Second ? 250 : Math.Min(wait * 2, 5000);
-            stop.WaitOne(wait);
+            WaitHandle.WaitAny([stop, retry], wait);
         }
     }
 
     void Film()
     {
         var monitor = Monitors.All().FirstOrDefault(m => m.Device == Device);
-        if (monitor == null) { Problem = "The monitor is off or unplugged"; stop.WaitOne(1000); return; }
+        if (monitor == null) { Problem = "The monitor is off or unplugged"; return; }
 
         using var gpu = new Gpu();
         gpu.RaisePriority();
@@ -102,30 +105,25 @@ public sealed unsafe class VideoPipeline : IDisposable
             if (format == null || stop.WaitOne(0)) return;   // told to stop: whoever comes next writes from here
             sink.Video(d, n, time, key, format);
             Frames++;
+            Problem = null;
             Interlocked.Exchange(ref lastFrame, Clock.Now);
         }
         using var encoder = new NvEncoder(gpu, config, Done);
         Format = format = new VideoFormat(config.Width, config.Height, config.Fps, config.Hevc, encoder.Header);
         using var scaler = new Scaler(gpu, config.Width, config.Height, Dxgi.RgbFull709, Dxgi.YuvStudio709);
         long period = Clock.Second / config.Fps;
-        ScreenCapture? screen = null;
-        try
-        {
-            screen = new ScreenCapture(gpu, monitor.Handle, settings.Cursor, period / 2);
-            Log.Write($"Video {Device} ({monitor.Name}): {config.Width}x{config.Height} at {config.Fps} fps, {(config.Hevc ? "HEVC" : "H.264")}, up to {config.MaxKbps / 1000} Mbps, on {gpu.Name}");
-            Loop(gpu, encoder, scaler, ref screen, monitor, config);
-        }
-        finally { screen?.Dispose(); }
+        using var screen = new ScreenView(gpu, monitor, settings.Cursor, period / 2);
+        Log.Write($"Video {Device} ({monitor.Name}): {config.Width}x{config.Height} at {config.Fps} fps, {(config.Hevc ? "HEVC" : "H.264")}, up to {config.MaxKbps / 1000} Mbps, on {gpu.Name}");
+        Loop(gpu, encoder, scaler, screen, monitor, config);
     }
 
-    void Loop(Gpu gpu, NvEncoder encoder, Scaler scaler, ref ScreenCapture? screen, MonitorInfo monitor, EncoderConfig config)
+    void Loop(Gpu gpu, NvEncoder encoder, Scaler scaler, ScreenView screen, MonitorInfo monitor, EncoderConfig config)
     {
         using var timer = new Timer100ns();
         bool any = false;
-        nint target = 0;
         void Draw(nint texture, int w, int h, long time)
         {
-            target = encoder.NextTexture();
+            var target = encoder.NextTexture();
             if (target == 0) return;
             scaler.Draw(texture, 0, w, h, target);
             any = true;
@@ -133,8 +131,7 @@ public sealed unsafe class VideoPipeline : IDisposable
 
         // Frame numbers count from the start of the clock, so every monitor and every restart lands on the same grid
         long i = Clock.Now * config.Fps / Clock.Second + 1;
-        long sinceKey = long.MaxValue / 2, lastNew = Clock.Now, lastCheck = Clock.Now, fresh = Clock.Now;
-        int quietFor = 10;
+        long sinceKey = long.MaxValue / 2, began = Clock.Now, lastCheck = Clock.Now;
         int keyEvery = config.Fps * 2;
         while (!stop.WaitOne(0))
         {
@@ -142,19 +139,10 @@ public sealed unsafe class VideoPipeline : IDisposable
             timer.Wait(due - Clock.Now);
             long now = Clock.Now;
 
-            if (screen!.TakeLatest(Draw)) { lastNew = now; quietFor = 10; }
-            else if (now - lastNew > quietFor * Clock.Second)
-            {
-                // Nothing moved for a while. Usually true, but screen capture has been known to go deaf after sleep or
-                // a mode change, so ask again from scratch. A new capture always starts with a picture.
-                screen.Dispose();
-                screen = new ScreenCapture(gpu, monitor.Handle, settings.Cursor, Clock.Second / config.Fps / 2);
-                fresh = now; lastNew = now;
-                quietFor = Math.Min(quietFor * 2, 60);
-            }
+            screen.TakeLatest(Draw);
             if (!any)
             {
-                if (now - fresh > 3 * Clock.Second) throw new TimeoutException("Windows isn't sending the screen's picture");
+                if (now - began > 3 * Clock.Second) throw new TimeoutException("Windows isn't sending the screen's picture");
                 i++;
                 continue;
             }

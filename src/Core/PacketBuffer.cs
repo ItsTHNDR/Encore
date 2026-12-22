@@ -97,8 +97,9 @@ public sealed class ReplayMemory : IDisposable
 
     public long InMemory => Interlocked.Read(ref used);
     public long OnDisk { get { lock (gate) return (long)(slots - freeSlots.Count) * Block.Size; } }
-    /// <summary>The temporary file couldn't be written (disk full?). Old replay parts get dropped early instead.</summary>
+    /// <summary>The temporary file can't be written (disk full?), so the replay is shorter than it should be.</summary>
     public volatile bool DiskProblem;
+    long tryAgain;
     public long Limit => limit;
 
     public ReplayMemory(long limitBytes, string tempFolder)
@@ -133,7 +134,15 @@ public sealed class ReplayMemory : IDisposable
     }
 
     /// <summary>True when the replay has to be cut short to stay within bounds, because the disk isn't taking it.</summary>
-    public bool Overflowing => DiskProblem && InMemory > limit;
+    public bool Overflowing
+    {
+        get
+        {
+            if (!DiskProblem || InMemory <= limit || Clock.Now > Interlocked.Read(ref tryAgain)) return false;
+            Sweep();
+            return InMemory > limit;
+        }
+    }
 
     void Move()
     {
@@ -142,7 +151,8 @@ public sealed class ReplayMemory : IDisposable
             work.WaitOne(2000);
             if (stopping) break;
             Sweep();
-            while (InMemory > limit && !stopping)
+            if (DiskProblem && InMemory < limit * 9 / 10) DiskProblem = false;   // fits without the disk now
+            while (InMemory > limit && !stopping && (!DiskProblem || Clock.Now > Interlocked.Read(ref tryAgain)))
             {
                 Block? b;
                 lock (gate) full.TryDequeue(out b);
@@ -151,10 +161,8 @@ public sealed class ReplayMemory : IDisposable
                 catch (Exception e)
                 {
                     if (!DiskProblem) Log.Error("Moving the replay to disk", e);
+                    Interlocked.Exchange(ref tryAgain, Clock.Now + 60 * Clock.Second);
                     DiskProblem = true;
-                    b.Release();
-                    Thread.Sleep(1000);
-                    break;
                 }
                 b.Release();
             }
@@ -167,7 +175,11 @@ public sealed class ReplayMemory : IDisposable
     void Sweep()
     {
         lock (gate)
-            while (full.TryPeek(out var b) && b.OnlyHolder) { full.Dequeue(); b.Release(); }
+            for (int i = full.Count; i > 0; i--)
+            {
+                var b = full.Dequeue();
+                if (b.OnlyHolder) b.Release(); else full.Enqueue(b);
+            }
     }
 
     internal void Freed(int bytes) => Interlocked.Add(ref used, -bytes);

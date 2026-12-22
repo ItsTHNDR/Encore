@@ -15,6 +15,7 @@ public sealed record EncoderConfig(int Width, int Height, int Fps, bool Hevc, in
     public int Preset { get; init; } = 4;
     public int Lookahead { get; init; }
     public bool TwoPass { get; init; }
+    public bool Spread { get; init; } = true;
 }
 
 /// <summary>One finished video frame, still in the encoder's own format (start codes between the pieces).</summary>
@@ -235,7 +236,7 @@ public sealed unsafe class NvEncoder : IDisposable
         c->VbvInitialDelay = c->MaxBitRate / 2;
         c->TargetQuality = (byte)(cfg.AverageKbps > 0 ? 0 : cfg.Quality);
         c->MultiPass = cfg.TwoPass ? 2 : 0;
-        uint flags = 1u << 3 | 8u << 12;                // spread bits to flat areas (sky, menus), medium strength
+        uint flags = cfg.Spread ? 1u << 3 | 8u << 12 : 0;   // more bits for flat areas (sky, menus), medium strength
         if (cfg.Lookahead > 0) { flags |= 1u << 5; c->LookaheadDepth = (ushort)cfg.Lookahead; }
         if (cfg.BFrames == 0) flags |= 1u << 9;         // never hold frames back
         c->RcFlags = flags;
