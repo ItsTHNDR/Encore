@@ -43,6 +43,7 @@ public sealed unsafe class MicTest : IDisposable
             int have = -Wasapi.Rate / 5, done = 0;   // some mics crackle when they're switched on
             // In a clip the noise is long known by the time somebody talks. So here it's listened to twice: now, and for real after.
             bool real = false;
+            float loudest = 0;
             var cleaner = new NoiseCleaner((p, n, _, _) =>
             {
                 if (!real) return;
@@ -70,10 +71,17 @@ public sealed unsafe class MicTest : IDisposable
                         }
                         have += n;
                     });
+                    loudest = Math.Max(loudest, most);
                     Level = Math.Max(most * Volume, Level * 0.8f);
                     Part = Math.Clamp(have / (double)Length, 0, 1);
                     Thread.Sleep(15);
                 }
+            }
+            if (loudest < 1e-4f)
+            {
+                // Muted with the button on the mic, it still sends sound. There's just nothing in it.
+                lock (gate) if (turn == mine) plain = clean = null;
+                return "Only silence came from the microphone. Is it muted?";
             }
             cleaner.Flush();
             real = true;
