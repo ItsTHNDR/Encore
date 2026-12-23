@@ -4,7 +4,8 @@ publish/
 dist/
 src/Tests/
 
-# graphify (local only)
+# only on the PC Encore is made on
+/PLAN.md
 /.claude/
 /CLAUDE.md
 /graphify-out/

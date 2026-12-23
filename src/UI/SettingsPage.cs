@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Globalization;
 using Encore.App;
 using Encore.Capture;
 using Encore.Core;
@@ -133,11 +134,12 @@ sealed class SettingsPage : Canvas
         }
         y += S(28);
 
-        Section(g, "Encore", 0, S(RowHeight) * 5);
+        Section(g, "Encore", 0, S(RowHeight) * 6);
         Switch(g, "startup", "Start with Windows", blocked && s.StartWithWindows ? "Turned off in Task Manager under \"Startup apps\", which wins over this" : "So Instant Replay is always there without thinking about it", s.StartWithWindows, (a, v) => a.StartWithWindows = v, blocked && s.StartWithWindows ? Theme.Warning : null);
         Switch(g, "popups", "Popups", "The little card at the top right. It's never in your clips", s.Popups, (a, v) => a.Popups = v);
         Switch(g, "sounds", "Sounds", "A quiet blip when something is saved", s.Sounds, (a, v) => a.Sounds = v);
         Switch(g, "cursor", "Show the mouse pointer in clips", "Games that hide it stay hidden", s.Cursor, (a, v) => a.Cursor = v);
+        Updating(g, s);
         var sr = Row(g, "Look", s.Theme, S(36) * Themes.All.Length);
         for (int i = 0; i < Themes.All.Length; i++)
         {
@@ -153,9 +155,38 @@ sealed class SettingsPage : Canvas
 
         Write(g, $"Encore {Application.ProductVersion.Split('+')[0]}", Theme.Small, Theme.Text3, new Rectangle(x, y, S(200), S(34)));
         int bx = x + width;
-        Button(g, "quit", new Rectangle(bx -= ButtonWidth("Quit Encore"), y, ButtonWidth("Quit Encore"), S(34)), "Quit Encore", () => Ask("Quit Encore?", "Instant Replay stops until you start Encore again.", ("Cancel", Encore.UI.Look.Normal, null), ("Quit", Encore.UI.Look.Red, () => { window.Link.Do("quit"); window.Close(); })), Encore.UI.Look.Quiet, enabled: window.Link.Alive);
+        Button(g, "quit", new Rectangle(bx -= ButtonWidth("Quit Encore"), y, ButtonWidth("Quit Encore"), S(34)), "Quit Encore", () => Ask("Quit Encore?", "Instant Replay stops until you start Encore again.", ("Cancel", Encore.UI.Look.Normal, null), ("Quit", Encore.UI.Look.Red, window.Quit)), Encore.UI.Look.Quiet, enabled: window.Link.Alive);
         Button(g, "log", new Rectangle(bx -= ButtonWidth("Open the log") + S(6), y, ButtonWidth("Open the log"), S(34)), "Open the log", () => ClipCanvas.Start(Paths.LogFile), Encore.UI.Look.Quiet);
         EndScroll(g, y + S(60));
+    }
+
+    string updates = "";
+    /// <summary>What it says about updates isn't true anymore.</summary>
+    public bool UpdateChanged => updates != AboutUpdates();
+
+    string AboutUpdates()
+    {
+        if (!window.Link.Alive || window.Link.Status.Update is not { } u) return "Looks on GitHub when Encore starts, and once a day";
+        if (u.Ready) return $"Encore {u.Version} is here and goes in when nothing is being recorded";
+        if (u.Got is { } got) return $"Getting Encore {u.Version}, {got:0%}";
+        if (u.Looking) return "Looking...";
+        if (u.Problem != null) return u.Problem;
+        if (u.Version != null) return $"Encore {u.Version} is out";
+        if (u.Checked?.ToLocalTime() is not { } t) return "Looks on GitHub when Encore starts, and once a day";
+        var day = ClipCanvas.Day(t);
+        return $"You have the newest one. Last looked {(day is "Today" or "Yesterday" ? day.ToLowerInvariant() : "on " + day)} at {t.ToString("h:mm tt", CultureInfo.InvariantCulture)}";
+    }
+
+    void Updating(Graphics g, AppSettings s)
+    {
+        updates = AboutUpdates();
+        var u = window.Link.Alive ? window.Link.Status.Update : null;
+        bool newer = u?.Version != null, hand = newer && u!.Problem == Updates.ByHand;
+        var what = hand ? "Open GitHub" : newer ? "Update" : "Look now";
+        int bw = ButtonWidth(what);
+        var r = Row(g, "Look for updates", updates, bw + S(76), u is { Problem: not null, Looking: false, Got: null } ? Theme.Warning : null);
+        Button(g, "look", new Rectangle(r.X, r.Y + S(1), bw, S(34)), what, () => { if (hand) ClipCanvas.Start(Updates.Page); else window.Link.Do(newer ? "update" : "look"); }, newer ? Encore.UI.Look.Primary : Encore.UI.Look.Normal, enabled: u is { Looking: false, Got: null });
+        Toggle(g, "updates", r, s.Updates, v => window.Link.Set(a => a.Updates = v));
     }
 
     static readonly Quality[] Qualities = Enum.GetValues<Quality>();

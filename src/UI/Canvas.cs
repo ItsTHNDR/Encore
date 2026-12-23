@@ -215,6 +215,10 @@ public abstract class Canvas : Control
     /// <summary>Tells something at the bottom of the page for a moment.</summary>
     public void Say(string text) { said = text; saying = true; hush.Stop(); hush.Start(); Invalidate(); }
 
+#if SELFTEST
+    public string Said => said;
+#endif
+
     void DrawSaid(Graphics g)
     {
         float a = Ease("said", saying);

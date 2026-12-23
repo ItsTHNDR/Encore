@@ -6,9 +6,13 @@ namespace Encore.Core;
 public static class Paths
 {
     public static readonly string Data = Environment.GetEnvironmentVariable("ENCORE_DATA") is { Length: > 0 } d
-        ? d : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Encore");
+        ? Path.GetFullPath(d) : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Encore");
     /// <summary>Set when running from a scratch folder for tests, so nothing touches the real one.</summary>
     public static readonly bool Scratch = Environment.GetEnvironmentVariable("ENCORE_DATA") is { Length: > 0 };
+#if SELFTEST
+    /// <summary>No popups, and windows stay behind everything else.</summary>
+    public static readonly bool Quiet = Environment.GetEnvironmentVariable("ENCORE_QUIET") is { Length: > 0 };
+#endif
     public static string Settings => Path.Combine(Data, "settings.json");
     public static string LogFile => Path.Combine(Data, "encore.log");
 }

@@ -47,6 +47,7 @@ sealed class ClipsPage(MainWindow window, ClipStore store) : ClipCanvas(window, 
         int tw = WidthOf("Clips", Theme.Title);
         if (list.Count > 0) Write(g, $"{list.Count} {(list.Count == 1 ? "clip" : "clips")}, {Bytes(list.Sum(c => c.Size))}", Theme.Body, Theme.Text2, new Rectangle(pad + tw + S(14), S(32), S(260), S(28)));
         Button(g, "folder", new Rectangle(pad + w - S(36), S(26), S(36), S(36)), "", () => { var f = Window.Link.Settings.Folder; try { Directory.CreateDirectory(f); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { } Start(f); }, Look.Quiet, Glyphs.Folder, tip: "Open the clips folder");
+        Button(g, "refresh", new Rectangle(pad + w - S(76), S(26), S(36), S(36)), "", LookAgain, Look.Quiet, Glyphs.Refresh, enabled: !looking, tip: "Look for clips again (F5)");
 
         Segments(g, "kind", new Rectangle(pad, S(76), SegmentsWidth(Kinds), S(38)), Kinds, kind, i => { kind = i; ScrollTo(0); Invalidate(); });
         var apps = all.Where(c => c.App != "").GroupBy(c => c.App, StringComparer.OrdinalIgnoreCase).OrderByDescending(a => a.Max(c => c.When)).Select(a => (Name: a.Key, Count: a.Count())).ToList();
@@ -54,6 +55,25 @@ sealed class ClipsPage(MainWindow window, ClipStore store) : ClipCanvas(window, 
             Choice(g, "app", new Rectangle(pad + w - S(230), S(76), S(230), S(38)), app ?? "All games and apps", () =>
                 apps.Select(a => ($"{a.Name}  ({a.Count})", a.Name == app, (Action)(() => { app = a.Name; ScrollTo(0); Invalidate(); }))).Prepend(("All games and apps", app == null, () => { app = null; ScrollTo(0); Invalidate(); })));
         if (ScrollPosition > 0) using (var line = new Pen(Theme.Line)) g.DrawLine(line, 0, top - 1, Width, top - 1);
+    }
+
+    bool looking;
+
+    async void LookAgain()
+    {
+        if (looking) return;
+        looking = true;
+        int fresh = await Store.Refresh();
+        looking = false;
+        if (IsDisposed) return;
+        Say(fresh > 0 ? $"Found {fresh} new {(fresh == 1 ? "clip" : "clips")}" : Store.Clips.Count > 0 ? "Nothing new, all clips are here" : "No clips in the folder");
+    }
+
+    protected override bool ProcessCmdKey(ref Message msg, Keys key)
+    {
+        if (key != Keys.F5 || Asking) return base.ProcessCmdKey(ref msg, key);
+        LookAgain();
+        return true;
     }
 
     void Empty(Graphics g, bool filtered)

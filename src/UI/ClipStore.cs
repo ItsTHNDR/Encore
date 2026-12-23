@@ -32,7 +32,7 @@ public sealed class ClipStore : IDisposable
 {
     readonly Control ui;
     readonly System.Windows.Forms.Timer soon = new() { Interval = 350 };
-    readonly List<FileSystemWatcher> watchers = [];
+    readonly Dictionary<string, FileSystemWatcher?> watchers = new(StringComparer.OrdinalIgnoreCase);
     readonly BlockingCollection<Action> work = new(new ConcurrentStack<Action>());   // newest first: what's on screen now
     readonly Dictionary<string, (Bitmap? Picture, long Used)> thumbs = [];
     readonly HashSet<string> asked = [];
@@ -43,6 +43,9 @@ public sealed class ClipStore : IDisposable
     volatile bool closing;
     Gpu? gpu;
 
+#if SELFTEST
+    public bool Blind;
+#endif
     public const int ThumbWidth = 400, ThumbHeight = 225;
     public List<Clip> Clips { get; private set; } = [];
     public bool Loaded { get; private set; }
@@ -56,41 +59,75 @@ public sealed class ClipStore : IDisposable
         worker.Start();
     }
 
+    /// <summary>Reads the folders again if they aren't the ones from before.</summary>
     public void Use(AppSettings s)
     {
         bool same = Loaded && All(settings).SequenceEqual(All(s), StringComparer.OrdinalIgnoreCase);
         settings = s;
-        if (same) return;
-        foreach (var w in watchers) w.Dispose();
-        watchers.Clear();
-        foreach (var root in All(s).Where(Directory.Exists))
+        if (!same) Scan();
+    }
+
+    /// <summary>
+    /// Keeps an eye on the folders that are there. The clips folder only appears with the first clip, and may be deleted
+    /// and come back, so this is looked at again every time.
+    /// </summary>
+    /// <returns>True if a folder is new.</returns>
+    bool Watch(List<string> there)
+    {
+        foreach (var gone in watchers.Keys.Except(there, StringComparer.OrdinalIgnoreCase).ToList()) { watchers[gone]?.Dispose(); watchers.Remove(gone); }
+        bool any = false;
+        foreach (var root in there)
+        {
+            if (watchers.ContainsKey(root)) continue;
+            any = true;
+            FileSystemWatcher? w = null;
             try
             {
-                var w = new FileSystemWatcher(root) { IncludeSubdirectories = true, NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName | NotifyFilters.Size, SynchronizingObject = ui };
-                void Look(object? _, EventArgs __) { soon.Stop(); soon.Start(); }
-                w.Created += Look; w.Deleted += Look; w.Renamed += Look; w.Changed += Look; w.Error += Look;
+                w = new FileSystemWatcher(root) { IncludeSubdirectories = true, NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName | NotifyFilters.Size, SynchronizingObject = ui };
+                void Look(object? _, EventArgs __)
+                {
+#if SELFTEST
+                    if (Blind) return;
+#endif
+                    soon.Stop(); soon.Start();
+                }
+                w.Created += Look; w.Deleted += Look; w.Renamed += Look; w.Changed += Look;
+                w.Error += (_, _) => { if (closing) return; if (watchers.Remove(root, out var dead)) dead?.Dispose(); soon.Stop(); soon.Start(); };   // it's gone, or too much happened at once
                 w.EnableRaisingEvents = true;
-                watchers.Add(w);
             }
-            catch (Exception e) when (e is IOException or ArgumentException or UnauthorizedAccessException) { Log.Error($"Watching {root}", e); }
-        Scan();
+            catch (Exception e) when (e is IOException or ArgumentException or UnauthorizedAccessException) { Log.Error($"Watching {root}", e); w?.Dispose(); w = null; }
+            watchers[root] = w;   // some places can't be watched, no use trying again and again
+        }
+        return any;
     }
 
     /// <summary>Reads the folders again.</summary>
-    public async void Scan()
+    public async void Scan() => await Look();
+
+    /// <summary>Reads the folders again, also what didn't work before. Says how many clips are new.</summary>
+    public async Task<int> Refresh()
+    {
+        while (scanning) await Task.Delay(20);
+        var had = Clips.Select(c => c.Path).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        Clips = [.. Clips.Where(c => !c.Broken)];
+        lock (thumbs) foreach (var bad in thumbs.Where(t => t.Value.Picture == null).ToList()) thumbs.Remove(bad.Key);
+        await Look();
+        return Clips.Count(c => !had.Contains(c.Path));
+    }
+
+    async Task Look()
     {
         if (scanning) { again = true; return; }
         scanning = true;
         var before = Clips.ToDictionary(c => c.Path, StringComparer.OrdinalIgnoreCase);
         var s = settings;
-        var found = await Task.Run(() => Find(s, before));
+        var (there, found) = await Task.Run(() => { var t = All(s).Where(Directory.Exists).ToList(); return (t, Find(s, t, before)); });
         scanning = false;
         if (closing) return;
         Clips = found; Loaded = true;
-        if (watchers.Count < All(s).Count(Directory.Exists)) { Loaded = false; Use(s); return; }   // the first clip just made its folder
         foreach (var c in found) if (c.Info == null && !c.Picture && !c.Broken) work.Add(() => Look(c));
         Changed?.Invoke();
-        if (again) { again = false; soon.Start(); }
+        if (Watch(there) | again) { again = false; soon.Start(); }   // something may have come in between
     }
 
     /// <summary>A clip got a new name. Shows it right away instead of after the next look.</summary>
@@ -104,13 +141,12 @@ public sealed class ClipStore : IDisposable
 
     static IEnumerable<string> All(AppSettings s) => s.Roots().Concat(s.OldFolders).Distinct(StringComparer.OrdinalIgnoreCase);
 
-    static List<Clip> Find(AppSettings s, Dictionary<string, Clip> before)
+    static List<Clip> Find(AppSettings s, List<string> roots, Dictionary<string, Clip> before)
     {
         var list = new List<Clip>();
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var root in All(s))
+        foreach (var root in roots)
         {
-            if (!Directory.Exists(root)) continue;
             bool old = s.OldFolders.Contains(root, StringComparer.OrdinalIgnoreCase);
             foreach (var dir in Safe(() => Directory.GetDirectories(root)).Prepend(root))
                 foreach (var f in Safe(() => new DirectoryInfo(dir).GetFiles()))
@@ -227,7 +263,7 @@ public sealed class ClipStore : IDisposable
     {
         closing = true;
         work.CompleteAdding();
-        foreach (var w in watchers) w.Dispose();
+        foreach (var w in watchers.Values) w?.Dispose();
         soon.Dispose();
     }
 }

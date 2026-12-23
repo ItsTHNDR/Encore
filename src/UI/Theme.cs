@@ -145,5 +145,5 @@ public static class Glyphs
     public const string Home = "\uE80F", Clips = "\uE8B2", Keyboard = "\uE765", Settings = "\uE713", Replay = "\uE777", Record = "\uE7C8", Stop = "\uE71A", Pause = "\uE769", Play = "\uE768",
         Camera = "\uE722", Mic = "\uE720", MicOff = "\uF781", Folder = "\uE838", Delete = "\uE74D", Cut = "\uE8C6", Edit = "\uE70F", Back = "\uE72B", Close = "\uE8BB", Check = "\uE73E", Warning = "\uE7BA",
         Volume = "\uE767", Mute = "\uE74F", Crop = "\uE7A8", More = "\uE712", Down = "\uE70D", Search = "\uE721", Refresh = "\uE72C", Photo = "\uE8B9", Power = "\uE7E8", Monitor = "\uE7F4", Info = "\uE946",
-        Start = "\uE892", End = "\uE893", Copy = "\uE8C8", Save = "\uE74E", Rename = "\uE8AC", Shrink = "\uE73F", Left = "\uE76B", Right = "\uE76C", Undo = "\uE7A7", Video = "\uE714", Open = "\uE8A7", Bolt = "\uE945";
+        Start = "\uE892", End = "\uE893", Copy = "\uE8C8", Save = "\uE74E", Rename = "\uE8AC", Shrink = "\uE73F", Left = "\uE76B", Right = "\uE76C", Undo = "\uE7A7", Video = "\uE714", Open = "\uE8A7", Bolt = "\uE945", Download = "\uE896";
 }

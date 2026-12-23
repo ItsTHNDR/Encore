@@ -6,7 +6,7 @@ using Encore.Media;
 
 namespace Encore.Engine;
 
-public enum NoticeKind { Saving, ReplaySaved, RecordingStarted, RecordingPaused, RecordingResumed, RecordingSaved, Screenshot, MicMuted, MicOn, ReplayOn, ReplayOff, Problem }
+public enum NoticeKind { Saving, ReplaySaved, RecordingStarted, RecordingPaused, RecordingResumed, RecordingSaved, Screenshot, MicMuted, MicOn, ReplayOn, ReplayOff, Tray, Updating, Updated, Problem }
 
 /// <summary>Something the user should see for a moment.</summary>
 public sealed record Notice(NoticeKind Kind, string Title, string Detail = "", string? Path = null);
@@ -34,6 +34,9 @@ public sealed class EngineStatus
     public string App { get; set; } = "";
     public string[] Monitors { get; set; } = [];
     public int Saving { get; set; }
+    /// <summary>Goes up with every file that's saved, so the window knows there's something new.</summary>
+    public int Saved { get; set; }
+    public App.UpdateStatus? Update { get; set; }
 }
 
 /// <summary>
@@ -306,7 +309,8 @@ public sealed class RecordingEngine : IDisposable
         }
     }
 
-    void Tell(Notice n) { Log.Write($"{n.Kind}: {n.Title}{(n.Detail == "" ? "" : ", " + n.Detail)}{(n.Path == null ? "" : " -> " + n.Path)}"); Notify?.Invoke(n); }
+    int saved;
+    void Tell(Notice n) { if (n.Path != null) Interlocked.Increment(ref saved); Log.Write($"{n.Kind}: {n.Title}{(n.Detail == "" ? "" : ", " + n.Detail)}{(n.Path == null ? "" : " -> " + n.Path)}"); Notify?.Invoke(n); }
 
     // ---- Instant Replay ----
 
@@ -597,7 +601,7 @@ public sealed class RecordingEngine : IDisposable
             RecordedBytes = channels.Sum(c => c.File?.Bytes ?? 0),
             MicOn = s.Mic, MicMuted = s.MicMuted, MicLevel = a?.Levels[AudioEngine.Mic] ?? 0, MicName = a?.MicName, MicProblem = a?.MicProblem,
             Problem = Problem, App = main == null ? "" : tracker.Latest(main.Device).Name,
-            Monitors = [.. channels.Select(c => c.Device)], Saving = saving,
+            Monitors = [.. channels.Select(c => c.Device)], Saving = saving, Saved = saved,
         };
     }
 

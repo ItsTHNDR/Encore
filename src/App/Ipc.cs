@@ -1,10 +1,12 @@
 using System.IO.Pipes;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Encore.Core;
 using Encore.Engine;
+using Microsoft.Win32.SafeHandles;
 
 namespace Encore.App;
 
@@ -47,6 +49,52 @@ public static class Ipc
 
     /// <summary>The window goes when Encore is quit. It still asks first if a clip has changes that aren't saved.</summary>
     public static void CloseWindow() { if (EventWaitHandle.TryOpenExisting(Name("CloseWindow"), out var close)) using (close) close.Set(); }
+
+    /// <summary>Brings up the window if there is one, hidden in the tray or not.</summary>
+    public static bool ShowWindow()
+    {
+        if (!WindowOpen() || !EventWaitHandle.TryOpenExisting(Name("ShowWindow"), out var show)) return false;
+        using (show) return show.Set();
+    }
+
+    /// <summary>Closes all of Encore and waits for it. False if something is still there after 20 seconds.</summary>
+    public static bool Quit()
+    {
+        if (EngineRuns()) using (var c = new Client()) c.Send(new() { Do = "quit" }).Wait(5000);
+        CloseWindow();
+        for (int i = 0; i < 200 && (EngineRuns() || WindowOpen()); i++) Thread.Sleep(100);   // a recording may still be finishing
+        return !EngineRuns() && !WindowOpen();
+    }
+
+    [DllImport("kernel32.dll")] static extern bool GetNamedPipeServerProcessId(SafePipeHandle pipe, out int pid);
+
+    /// <summary>The exe of the Encore that's running.</summary>
+    static string? EngineFile()
+    {
+        try
+        {
+            using var p = new NamedPipeClientStream(".", Pipe, PipeDirection.InOut, PipeOptions.CurrentUserOnly);
+            p.Connect(1500);
+            if (!GetNamedPipeServerProcessId(p.SafePipeHandle, out int pid)) return null;
+            using var e = System.Diagnostics.Process.GetProcessById(pid);
+            return e.MainModule?.FileName;
+        }
+        catch (Exception e) when (e is IOException or TimeoutException or UnauthorizedAccessException or ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception) { return null; }
+    }
+
+    /// <summary>
+    /// Opened by hand while another copy of Encore runs, an older one say. This is the one that's wanted then, so the
+    /// other one closes. But never in the middle of a recording.
+    /// </summary>
+    /// <returns>The other copy, if it stays.</returns>
+    public static string? TakeOver()
+    {
+        if (EngineFile() is not { } other || other.Equals(Environment.ProcessPath, StringComparison.OrdinalIgnoreCase)) return null;
+        using (var c = new Client()) if (c.Send(new() { Do = "status" }).GetAwaiter().GetResult()?.Status is { Recording: true }) return other;
+        Log.Write($"Taking over from {other}");
+        Quit();
+        return null;
+    }
 
     static bool Runs(string what)
     {

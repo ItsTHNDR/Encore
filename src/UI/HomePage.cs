@@ -17,7 +17,7 @@ sealed class HomePage(MainWindow window, ClipStore store) : ClipCanvas(window, s
     public void Fresh()
     {
         var s = Window.Link.Status;
-        var now = (Window.Link.Alive, s.ReplayOn, s.Recording, s.Paused, s.MicOn, s.MicMuted, (s.Problem, s.MicProblem), (s.Saving > 0, s.ReplaySeconds > 0.5, s.App));
+        var now = (Window.Link.Alive, s.ReplayOn, s.Recording, s.Paused, s.MicOn, s.MicMuted, (s.Problem, s.MicProblem), (s.Saving > 0, s.ReplaySeconds > 0.5, s.App), (s.Update?.Version, s.Update?.Got, s.Update?.Ready, s.Update?.Problem));
         if (now.Equals(shape) && moving > 0) Invalidate(new Rectangle(0, 0, Width, moving));
         else { shape = now; Invalidate(); }
     }
@@ -41,6 +41,15 @@ sealed class HomePage(MainWindow window, ClipStore store) : ClipCanvas(window, s
         if (!alive) y = Banner(g, y, pad, w, "Encore isn't running, so nothing is being recorded.", "Start it", Link.StartEngine);
         else if (s.Problem != null) y = Banner(g, y, pad, w, s.Problem, null, null);
         else if (s.MicProblem != null && s.MicOn) y = Banner(g, y, pad, w, s.MicProblem, "Settings", () => Window.Go(Page.Settings));
+        else if (s.Update is { Version: { } v } u)
+        {
+            void Update() => Window.Link.Do("update");
+            y = u.Ready ? Banner(g, y, pad, w, s.Recording ? $"Encore {v} is here and goes in when the recording ends." : $"Putting in Encore {v}, back in a moment.", null, null, Theme.Accent, Glyphs.Download, 1)
+              : u.Got is { } got ? Banner(g, y, pad, w, $"Getting Encore {v}, {got:0%}", null, null, Theme.Accent, Glyphs.Download, got)
+              : u.Problem == Updates.ByHand ? Banner(g, y, pad, w, $"Encore {v} is out. {u.Problem}.", "Open GitHub", () => Start(Updates.Page))
+              : u.Problem != null ? Banner(g, y, pad, w, $"Encore {v}: {u.Problem}", "Try again", Update)
+              : Banner(g, y, pad, w, $"Encore {v} is out. The replay starts over when it updates.", "Update", Update, Theme.Accent, Glyphs.Download);
+        }
 
         int half = (w - gap) / 2, h = S(266);
         Replay(g, new Rectangle(pad, y, half, h), s, set, alive);
@@ -72,11 +81,18 @@ sealed class HomePage(MainWindow window, ClipStore store) : ClipCanvas(window, s
         EndScroll(g, y + S(26));
     }
 
-    int Banner(Graphics g, int y, int x, int w, string text, string? button, Action? click)
+    int Banner(Graphics g, int y, int x, int w, string text, string? button, Action? click, Color? color = null, string glyph = Glyphs.Warning, double? done = null)
     {
         var r = new Rectangle(x, y, w, S(52));
-        Theme.Fill(g, Theme.Mix(Theme.Card, Theme.Warning, 0.13f), r, S(12));
-        Glyph(g, Glyphs.Warning, Theme.Warning, new Rectangle(r.X + S(14), r.Y, S(24), r.Height));
+        var c = color ?? Theme.Warning;
+        Theme.Fill(g, Theme.Mix(Theme.Card, c, 0.13f), r, S(12));
+        Glyph(g, glyph, c, new Rectangle(r.X + S(14), r.Y, S(24), r.Height));
+        if (done is { } d)
+        {
+            var bar = new RectangleF(r.Right - S(180), r.Y + (r.Height - S(4)) / 2f, S(160), S(4));
+            Theme.Fill(g, Theme.Track, bar, S(2));
+            if (d > 0.02) Theme.Fill(g, c, bar with { Width = (float)(bar.Width * d) }, S(2));
+        }
         Write(g, text, Theme.Body, Theme.TextMain, new Rectangle(r.X + S(50), r.Y, r.Width - S(190), r.Height));
         if (button != null) { int bw = ButtonWidth(button); Button(g, "banner", new Rectangle(r.Right - bw - S(10), r.Y + S(9), bw, S(34)), button, click!, Look.Primary); }
         return r.Bottom + S(16);
@@ -101,12 +117,12 @@ sealed class HomePage(MainWindow window, ClipStore store) : ClipCanvas(window, s
         Write(g, on ? "Keeps what just happened" : "Off, nothing is being kept", Theme.Small, Theme.Text2, new Rectangle(x + S(54), y + S(21), w - S(110), S(20)));
         Toggle(g, "replay", new Rectangle(x, y, w, S(40)), set.ReplayOn, v => Window.Link.Do("replay", v), alive);
 
-        // How much it has only matters until it's full. From then on it slides along, and a save always gets all of it.
+        // No timer or bar: it slides along, and a save gets the last minutes whenever it happens
         y += S(60);
         double have = on ? s.ReplaySeconds : 0, want = set.ReplayMinutes * 60;
         int bw = WidthOf(length, Theme.Big), room = w - bw - S(10);
         Write(g, length, Theme.Big, on ? Theme.TextMain : Theme.Text3, new Rectangle(x, y, bw + S(8), S(40)));
-        var note = !on ? "" : have < want - 1.5 ? $"{Length(Math.Floor(have))} so far" : "up to the moment you save";
+        var note = on ? "up to the moment you save" : "";
         if (WidthOf(note, Theme.Body) <= room) Write(g, note, Theme.Body, Theme.Text2, new Rectangle(x + bw + S(10), y + S(8), room, S(30)));
 
         y += S(44);

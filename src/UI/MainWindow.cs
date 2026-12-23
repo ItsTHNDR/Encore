@@ -25,6 +25,8 @@ public sealed class MainWindow : Form
         public int Height { get; set; }
         public bool Maximized { get; set; }
         public double Loudness { get; set; } = 1;
+        /// <summary>Was told once that Encore goes on without the window.</summary>
+        public bool KnowsTray { get; set; }
     }
 
     /// <summary>Comes up behind whatever is being used (for tests).</summary>
@@ -59,11 +61,20 @@ public sealed class MainWindow : Form
         AppDomain.CurrentDomain.UnhandledException += (_, e) => Log.Write($"Window crash: {e.ExceptionObject}");
         ApplicationConfiguration.Initialize();
         Theme.Apply(Themes.ByName(AppSettings.Load().Theme));
+#if SELFTEST
+        using var w = new MainWindow { Quietly = Paths.Quiet };
+#else
         using var w = new MainWindow();
+#endif
         _ = w.Handle;
         RegisteredWaitHandle On(WaitHandle told, Action act) => ThreadPool.RegisterWaitForSingleObject(told, (_, _) => { try { w.BeginInvoke(act); } catch (InvalidOperationException) { } }, null, -1, false);
-        RegisteredWaitHandle showing = On(show, w.ComeUp), closing = On(close, w.Close);
-        w.Shown += async (_, _) => { w.ComeUp(); await w.Link.Start(); };
+        RegisteredWaitHandle showing = On(show, w.ComeUp), closing = On(close, () => { w.quitting = true; w.Close(); });
+        w.Shown += async (_, _) =>
+        {
+            w.ComeUp();
+            await w.Link.Start();
+            if (w.Link.Settings.Updates && w.Link.Status.Update is { Looking: false } u && !(DateTime.UtcNow - u.Checked < TimeSpan.FromHours(1))) w.Link.Do("look");
+        };
         Application.Run(w);
         showing.Unregister(null);
         closing.Unregister(null);
@@ -86,6 +97,7 @@ public sealed class MainWindow : Form
         foreach (var p in pages.Values) { p.Visible = false; Controls.Add(p); }
         Controls.Add(side);
         shown = pages[Page.Home];
+        rest.Tick += (_, _) => { if (shown is not EditorPage { Busy: true } and not EditorPage { Edited: true }) Close(); };
         Link.Changed += Fresh;
         Link.SettingsChanged += SettingsChanged;
         Store.Changed += () => shown.Invalidate();
@@ -133,7 +145,7 @@ public sealed class MainWindow : Form
         if (shown is EditorPage { Leaving: false } e) { e.LeaveFor(() => { Current = p; Back(); }); return; }
         Current = p;
         Show(pages[p]);
-        if (p is Page.Clips or Page.Home) Store.Use(Link.Settings);
+        if (p is Page.Clips or Page.Home) { Store.Use(Link.Settings); Store.Scan(); }
         if (p == Page.Settings) ((SettingsPage)pages[p]).Look();
     }
 
@@ -176,12 +188,15 @@ public sealed class MainWindow : Form
 
     // ---- what the running part says ----
 
+    int saved;
+
     void Fresh()
     {
-        if (WindowState == FormWindowState.Minimized) return;
+        if (Link.Status.Saved != saved) { saved = Link.Status.Saved; Store.Scan(); }
+        if (Away) return;
         side.Fresh();
         if (shown is HomePage h) h.Fresh();
-        else if (shown is KeysPage || shown is SettingsPage { Listening: true }) shown.Invalidate();
+        else if (shown is KeysPage || shown is SettingsPage p && (p.Listening || p.UpdateChanged)) shown.Invalidate();
     }
 
     void SettingsChanged()
@@ -198,16 +213,54 @@ public sealed class MainWindow : Form
     }
 
     /// <summary>Asks often while levels and timers are on screen, rarely otherwise.</summary>
-    void Pace() => Link.Every = WindowState == FormWindowState.Minimized ? 2000 : shown is HomePage or SettingsPage ? ContainsFocus || ActiveForm == this ? 100 : 250 : 500;
+    void Pace() => Link.Every = Away ? 2000 : shown is HomePage or SettingsPage ? ContainsFocus || ActiveForm == this ? 100 : 250 : 500;
 
     protected override void OnActivated(EventArgs e) { base.OnActivated(e); Pace(); shown?.Invalidate(); }
     protected override void OnDeactivate(EventArgs e) { base.OnDeactivate(e); Pace(); }
     protected override void OnResize(EventArgs e) { base.OnResize(e); if (Link != null) Pace(); }
 
+    bool Away => !Visible || WindowState == FormWindowState.Minimized;
+    protected override void OnVisibleChanged(EventArgs e) { base.OnVisibleChanged(e); if (Link != null) Pace(); }
+
+    // ---- into the tray and back ----
+
+    /// <summary>Nobody has asked for the window in a while, so it doesn't have to be there and take memory. Encore itself goes on.</summary>
+    readonly System.Windows.Forms.Timer rest = new() { Interval = 5 * 60_000 };
+    /// <summary>All of Encore is closing, not just the window.</summary>
+    bool quitting;
+
+    protected override void WndProc(ref Message m)
+    {
+        // Minimize puts it in the tray, not on the taskbar. Unless there's no tray icon to get it back with.
+        if (m.Msg == 0x112 && ((long)m.WParam & 0xFFF0) == 0xF020 && Link.Alive) { IntoTray(); return; }
+        base.WndProc(ref m);
+    }
+
+    void IntoTray()
+    {
+        if (shown is EditorPage { Player: { Playing: true } p }) p.Pause();
+        Hide();
+        rest.Start();
+        if (Mention()) Link.Do("tray");
+    }
+
+    /// <summary>The first time the window goes away, it's worth saying that Encore doesn't.</summary>
+    bool Mention() => !quitting && Link.Alive && !memory.KnowsTray && (memory.KnowsTray = true);
+
+    public void Quit() { quitting = true; Link.Do("quit"); Close(); }
+
+#if SELFTEST
+    public void RestAfter(int ms) => rest.Interval = ms;
+    public void FromTray() => ComeUp();
+#endif
+
     void ComeUp()
     {
+        rest.Stop();
+        Store.Scan();
         if (WindowState == FormWindowState.Minimized) WindowState = memory.Maximized ? FormWindowState.Maximized : FormWindowState.Normal;
         Show();
+        if (Quietly) return;
         Activate();
         Interop.Win32.SetForegroundWindow(Handle);
     }
@@ -217,11 +270,13 @@ public sealed class MainWindow : Form
         if (e.CloseReason == CloseReason.UserClosing && shown is EditorPage { Leaving: false } clip && (clip.Busy || clip.Edited))
         {
             e.Cancel = true;
-            if (WindowState == FormWindowState.Minimized) ComeUp();
+            if (Away) ComeUp();
             clip.LeaveFor(() => { clip.Leaving = true; Close(); });
             return;
         }
         base.OnFormClosing(e);
+        rest.Stop();
+        if (e.CloseReason == CloseReason.UserClosing && Mention()) Link.Tell("tray");
         var b = WindowState == FormWindowState.Normal ? Bounds : RestoreBounds;
         (memory.X, memory.Y, memory.Width, memory.Height, memory.Maximized) = (b.X, b.Y, b.Width, b.Height, WindowState == FormWindowState.Maximized);
         try { Directory.CreateDirectory(Paths.Data); File.WriteAllText(MemoryFile, JsonSerializer.Serialize(memory)); }

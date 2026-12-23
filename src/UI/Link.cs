@@ -80,6 +80,9 @@ public sealed class Link : IDisposable
         await Look();
     }
 
+    /// <summary>For when the window is about to go: waits until it's heard.</summary>
+    public void Tell(string what) => Task.Run(() => client.Send(new() { Do = what }, 800)).Wait(1000);
+
     /// <summary>Changes a setting. Sent a moment later, so dragging a slider doesn't restart anything a hundred times.</summary>
     public void Set(Action<AppSettings> change)
     {
@@ -108,6 +111,7 @@ public sealed class Link : IDisposable
     }
 
     /// <summary>For pictures of the window: made-up numbers instead of a running engine.</summary>
+    public void Gone() => Alive = false;
     public void Pretend(EngineStatus s, AppSettings settings, string[] taken) { Status = s; Settings = settings; Taken = taken; Alive = true; }
 
     public void Dispose()

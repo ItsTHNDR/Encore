@@ -49,6 +49,8 @@ public sealed class AppSettings
     public bool StartWithWindows { get; set; } = true;
     public bool Popups { get; set; } = true;
     public bool Sounds { get; set; } = true;
+    /// <summary>Look for a newer Encore at the start and once a day.</summary>
+    public bool Updates { get; set; } = true;
     public string Theme { get; set; } = "Encore";
 
     public const double MaxMinutes = 20;

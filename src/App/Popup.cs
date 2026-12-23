@@ -56,7 +56,7 @@ public sealed unsafe class Popup : NativeWindow, IDisposable
         int gap = (int)(12 * k);
         home = new Point(m.Bounds.Right - card.Width - gap, m.Bounds.Top + gap + (int)(16 * k));
         slide = (int)(26 * k);
-        lasts = n.Kind == NoticeKind.Problem ? 5 * Core.Clock.Second : 26 * Core.Clock.Second / 10;
+        lasts = n.Kind is NoticeKind.Problem or NoticeKind.Tray or NoticeKind.Updated ? 5 * Core.Clock.Second : 26 * Core.Clock.Second / 10;
         shownAt = Core.Clock.Now;
         visible = true;
         Step();
@@ -100,6 +100,9 @@ public sealed unsafe class Popup : NativeWindow, IDisposable
             NoticeKind.MicOn => (Glyphs.Mic, Theme.Good),
             NoticeKind.ReplayOn => (Glyphs.Replay, Theme.Accent),
             NoticeKind.ReplayOff => (Glyphs.Replay, Theme.Text3),
+            NoticeKind.Tray => (Glyphs.Replay, Theme.Accent),
+            NoticeKind.Updating => (Glyphs.Download, Theme.Accent),
+            NoticeKind.Updated => (Glyphs.Check, Theme.Good),
             _ => (Glyphs.Warning, Theme.Warning),
         };
         using var title = new Font(Theme.Strong.FontFamily, 14.5f * k, FontStyle.Bold, GraphicsUnit.Pixel);
