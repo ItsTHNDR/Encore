@@ -52,7 +52,8 @@ public sealed unsafe class NoiseCleaner
     ulong busy;                   // same: louder than the noise
     readonly float[] levels = new float[Breath], strengths = new float[Syllable];
     float lately;
-    long voice = Never, spoken = Never, since;   // the last hop that was part of a voice, the last one with a pitch, and where that began
+    long voice;                   // the last hop that was part of a voice. The start counts as one: it may be in the middle of a word
+    long spoken = Never, since;   // the last hop with a pitch, and where that began
     const long Never = long.MinValue / 2;
     float gate = Shut;
 
@@ -100,7 +101,7 @@ public sealed unsafe class NoiseCleaner
         foreach (var a in new[] { last, sum, ready, before, low, levels, strengths }) Array.Clear(a);
         marks.Clear();
         heard = given = hop = 0; fresh = pitched = steady = pitch = 0; busy = 0; f1 = f2 = f3 = f4 = lately = 0;
-        voice = spoken = Never; gate = Shut; jumped = true;
+        voice = 0; spoken = Never; gate = Shut; jumped = true;
     }
 
     long TimeOf(long sample)
