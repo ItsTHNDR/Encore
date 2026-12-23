@@ -191,14 +191,17 @@ public static unsafe class Exporter
 
     static Track Like(Track v, int width, int height, byte[] entry) => new() { Video = true, Name = "Video", Timescale = v.Timescale, Width = width, Height = height, Entry = entry };
 
-    /// <summary>Good enough that nobody sees the picture was made again, without blowing up the file.</summary>
+    /// <summary>
+    /// Good enough that nobody sees the picture was made again, without blowing up the file. With this many bits the
+    /// slower presets look the same and come out the same size, they only take up to three times as long.
+    /// </summary>
     static EncoderConfig Same(Track v, long[] times, int w, int h, int fps)
     {
         long bytes = 0;
         foreach (var n in v.Table.Sizes) bytes += n;
         double kbps = bytes * 8.0 / 1000 / Math.Max(0.1, times[^1] / (double)v.Timescale) * ((double)w * h / Math.Max(1, (double)v.Width * v.Height));
         bool hevc = v.Entry.AsSpan(4, 4).SequenceEqual("hvc1"u8);
-        return new EncoderConfig(w, h, fps, hevc, hevc ? 21 : 19, (int)Math.Clamp(kbps * 2, 12_000, 200_000)) { Preset = 5 };
+        return new EncoderConfig(w, h, fps, hevc, hevc ? 21 : 19, (int)Math.Clamp(kbps * 2, 12_000, 200_000)) { Preset = 2 };
     }
 
     /// <summary>

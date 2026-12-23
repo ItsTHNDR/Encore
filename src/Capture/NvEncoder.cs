@@ -105,6 +105,7 @@ public sealed unsafe class NvEncoder : IDisposable
         [FieldOffset(48)] public uint DarHeight;
         [FieldOffset(52)] public uint FpsNum;
         [FieldOffset(56)] public uint FpsDen;
+        [FieldOffset(60)] public uint EnableEvents;
         [FieldOffset(64)] public uint EnablePtd;
         [FieldOffset(88)] public Config* Config;
         [FieldOffset(136)] public int Tuning;
@@ -121,18 +122,21 @@ public sealed unsafe class NvEncoder : IDisposable
     struct PicParams
     {
         [FieldOffset(0)] public uint Version; [FieldOffset(4)] public uint Width; [FieldOffset(8)] public uint Height; [FieldOffset(16)] public uint Flags;
-        [FieldOffset(24)] public ulong TimeStamp; [FieldOffset(40)] public nint Input; [FieldOffset(48)] public nint Output;
+        [FieldOffset(24)] public ulong TimeStamp; [FieldOffset(40)] public nint Input; [FieldOffset(48)] public nint Output; [FieldOffset(56)] public nint Event;
         [FieldOffset(64)] public int Format; [FieldOffset(68)] public int Structure;
     }
     [StructLayout(LayoutKind.Explicit, Size = 2048)]
     struct LockBits { [FieldOffset(0)] public uint Version; [FieldOffset(8)] public nint Buffer; [FieldOffset(36)] public uint Bytes; [FieldOffset(40)] public ulong TimeStamp; [FieldOffset(56)] public byte* Data; [FieldOffset(64)] public int PictureType; }
     [StructLayout(LayoutKind.Explicit, Size = 1544)] struct SequenceParams { [FieldOffset(0)] public uint Version; [FieldOffset(4)] public uint InSize; [FieldOffset(16)] public byte* Buffer; [FieldOffset(24)] public uint* OutSize; }
 
+    [StructLayout(LayoutKind.Explicit, Size = 256)] struct CapsParam { [FieldOffset(0)] public uint Version; [FieldOffset(4)] public int What; }
+    [StructLayout(LayoutKind.Explicit, Size = 1544)] struct EventParams { [FieldOffset(0)] public uint Version; [FieldOffset(8)] public nint Event; }
+
     [DllImport("nvEncodeAPI64.dll")] static extern int NvEncodeAPICreateInstance(Functions* list);
     [DllImport("nvEncodeAPI64.dll")] static extern int NvEncodeAPIGetMaxSupportedVersion(uint* version);
 
     sealed class Input { public nint Texture, Registered, Mapped; public int InFlight; }
-    sealed class Output { public nint Buffer; public Input? In; }
+    sealed class Output { public nint Buffer; public Input? In; public AutoResetEvent? Done; }
 
     readonly nint* fn = (nint*)NativeMemory.AllocZeroed(2552);
     readonly EncoderConfig cfg;
@@ -144,9 +148,11 @@ public sealed unsafe class NvEncoder : IDisposable
     readonly Queue<Output> held = [];   // given to the encoder, but it may want more frames first
     readonly int delay;
     readonly Thread reader;
+    readonly AutoResetEvent returned = new(false);   // a texture came back
+    AutoResetEvent? end;
     Input? current;
     volatile Exception? failure;
-    volatile bool closing;
+    volatile bool closing, stuck;
 
     /// <summary>Codec setup data every player needs first (SPS/PPS), with start codes.</summary>
     public byte[] Header { get; }
@@ -182,6 +188,9 @@ public sealed unsafe class NvEncoder : IDisposable
             session = s;
 
             var codec = config.Hevc ? Hevc : H264;
+            var ask = new CapsParam { Version = Ver(1), What = 30 };
+            int events = 0;
+            if (((delegate* unmanaged<nint, Guid, CapsParam*, int*, int>)Fn(7))(s, codec, &ask, &events) != 0) events = 0;   // whether it can say when a frame is done
             var preset = Presets[Math.Clamp(config.Preset, 1, 7) - 1];
             var pc = (PresetConfig*)NativeMemory.AllocZeroed(5128);
             try
@@ -194,7 +203,7 @@ public sealed unsafe class NvEncoder : IDisposable
                 var init = new InitParams
                 {
                     Version = Ver(6, true), Encode = codec, Preset = preset, Width = (uint)config.Width, Height = (uint)config.Height,
-                    DarWidth = (uint)config.Width, DarHeight = (uint)config.Height, FpsNum = (uint)config.Fps, FpsDen = (uint)config.FpsDen, EnablePtd = 1, Config = c, Tuning = 1,
+                    DarWidth = (uint)config.Width, DarHeight = (uint)config.Height, FpsNum = (uint)config.Fps, FpsDen = (uint)config.FpsDen, EnableEvents = events != 0 ? 1u : 0, EnablePtd = 1, Config = c, Tuning = 1,
                 };
                 Check(((delegate* unmanaged<nint, InitParams*, int>)Fn(11))(s, &init), $"setup {config.Width}x{config.Height}");
             }
@@ -212,8 +221,11 @@ public sealed unsafe class NvEncoder : IDisposable
             {
                 var b = new CreateBitstream { Version = Ver(1) };
                 Check(((delegate* unmanaged<nint, CreateBitstream*, int>)Fn(14))(s, &b), "output buffer");
-                free.Add(outputs[i] = new Output { Buffer = b.Buffer });
+                outputs[i] = new Output { Buffer = b.Buffer };
+                if (events != 0) Share(outputs[i].Done = new(false), true);
+                free.Add(outputs[i]);
             }
+            if (events != 0) Share(end = new(false), true);
 
             var buf = stackalloc byte[1024];
             uint size = 0;
@@ -226,6 +238,14 @@ public sealed unsafe class NvEncoder : IDisposable
     }
 
     nint Fn(int i) => fn[1 + i];
+
+    /// <summary>Lets the driver know an event it can set, or takes it away again.</summary>
+    void Share(AutoResetEvent e, bool on)
+    {
+        var p = new EventParams { Version = Ver(1), Event = e.SafeWaitHandle.DangerousGetHandle() };
+        int st = ((delegate* unmanaged<nint, EventParams*, int>)Fn(on ? 23 : 24))(session, &p);
+        if (on) Check(st, "events");
+    }
 
     void Configure(Config* c)
     {
@@ -279,8 +299,9 @@ public sealed unsafe class NvEncoder : IDisposable
                 return i.Texture;
             }
             if (failure is { } f) throw f;
-            if (Environment.TickCount64 >= until) return 0;
-            Thread.Sleep(1);
+            long left = until - Environment.TickCount64;
+            if (left <= 0) return 0;
+            returned.WaitOne((int)left);
         }
     }
 
@@ -299,7 +320,7 @@ public sealed unsafe class NvEncoder : IDisposable
         var p = new PicParams
         {
             Version = Ver(6, true), Width = (uint)cfg.Width, Height = (uint)cfg.Height, Flags = key ? 2u : 0, TimeStamp = (ulong)pts,
-            Input = current.Mapped, Output = o.Buffer, Format = 1, Structure = 1,
+            Input = current.Mapped, Output = o.Buffer, Event = o.Done?.SafeWaitHandle.DangerousGetHandle() ?? 0, Format = 1, Structure = 1,
         };
         o.In = current;
         Interlocked.Increment(ref current.InFlight);
@@ -314,7 +335,7 @@ public sealed unsafe class NvEncoder : IDisposable
     /// <summary>No more frames: push out what's left and wait for it.</summary>
     public void Finish()
     {
-        var p = new PicParams { Version = Ver(6, true), Flags = 8 };
+        var p = new PicParams { Version = Ver(6, true), Flags = 8, Event = end?.SafeWaitHandle.DangerousGetHandle() ?? 0 };
         int st = ((delegate* unmanaged<nint, PicParams*, int>)Fn(16))(session, &p);
         if (st != 0 && st != 17) throw new NativeError(st, "Video encoder: finish");
         while (held.TryDequeue(out var r)) busy.Add(r);
@@ -323,6 +344,30 @@ public sealed unsafe class NvEncoder : IDisposable
         if (failure is { } f) throw f;
     }
 
+    /// <summary>
+    /// Sleeps until the card has finished this frame. Reading it right away would wait too, but inside the driver, which
+    /// lets nobody else near the card meanwhile: capturing and decoding would have to take turns with the encoder.
+    /// </summary>
+    void Await(Output o)
+    {
+        for (int i = 0; o.Done is { } done && !Came(done); i++)
+        {
+            int lost = gpu.LostReason;
+            if (lost != 0) throw new NativeError(lost, "Graphics card");
+            if (i < 40) continue;
+            stuck = true;
+            throw new TimeoutException("The video encoder doesn't answer");
+        }
+    }
+
+#if SELFTEST
+    /// <summary>Tests can act as if the card never finished a frame.</summary>
+    public static volatile bool Silent;
+    static bool Came(AutoResetEvent done) { if (!Silent) return done.WaitOne(250); Thread.Sleep(250); return false; }
+#else
+    static bool Came(AutoResetEvent done) => done.WaitOne(250);
+#endif
+
     void ReadLoop()
     {
         var l = (LockBits*)NativeMemory.AllocZeroed((nuint)sizeof(LockBits));
@@ -330,6 +375,7 @@ public sealed unsafe class NvEncoder : IDisposable
         {
             foreach (var o in busy.GetConsumingEnumerable())
             {
+                Await(o);
                 new Span<byte>(l, sizeof(LockBits)).Clear();
                 l->Version = Ver(1, true);
                 l->Buffer = o.Buffer;
@@ -337,11 +383,12 @@ public sealed unsafe class NvEncoder : IDisposable
                 try { if (!closing) sink(l->Data, (int)l->Bytes, (long)l->TimeStamp, l->PictureType == 3); }
                 finally { ((delegate* unmanaged<nint, nint, int>)Fn(18))(session, o.Buffer); }
                 Interlocked.Decrement(ref o.In!.InFlight);
+                returned.Set();
                 o.In = null;
                 free.Add(o);
             }
         }
-        catch (Exception e) { failure = e; }
+        catch (Exception e) { failure = e; returned.Set(); }
         finally { NativeMemory.Free(l); }
     }
 
@@ -349,7 +396,7 @@ public sealed unsafe class NvEncoder : IDisposable
     {
         closing = true;
         if (!busy.IsAddingCompleted) busy.CompleteAdding();
-        if (reader.IsAlive && !reader.Join(3000)) { gpu.Troubled = true; return; }   // stuck inside the driver: leave it alone, touching it now could take the app down
+        if (reader.IsAlive && !reader.Join(3000) || stuck) { gpu.Troubled = true; return; }   // stuck inside the driver: leave it alone, touching it now could take the app down
         if (session != 0)
         {
             foreach (var i in inputs)
@@ -358,11 +405,20 @@ public sealed unsafe class NvEncoder : IDisposable
                 if (i.Mapped != 0) ((delegate* unmanaged<nint, nint, int>)Fn(26))(session, i.Mapped);
                 if (i.Registered != 0) ((delegate* unmanaged<nint, nint, int>)Fn(31))(session, i.Registered);
             }
-            foreach (var o in outputs) if (o != null) ((delegate* unmanaged<nint, nint, int>)Fn(15))(session, o.Buffer);
+            foreach (var o in outputs)
+            {
+                if (o == null) continue;
+                if (o.Done != null) Share(o.Done, false);
+                ((delegate* unmanaged<nint, nint, int>)Fn(15))(session, o.Buffer);
+            }
+            if (end != null) Share(end, false);
             ((delegate* unmanaged<nint, int>)Fn(27))(session);
             session = 0;
         }
         foreach (var i in inputs) if (i != null) Com.Release(ref i.Texture);
+        foreach (var o in outputs) o?.Done?.Dispose();
+        end?.Dispose();
+        returned.Dispose();
         NativeMemory.Free(fn);
     }
 }
