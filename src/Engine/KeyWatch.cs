@@ -158,7 +158,7 @@ public sealed unsafe class KeyWatch : IDisposable
                 was = on;
                 if (now - lastTrim > 10 * Clock.Second) { lastTrim = now; lock (logs) foreach (var l in logs.Values) l.TrimBefore(now - Interlocked.Read(ref keep)); }
 #if SELFTEST
-                if (Pretend is { } pretend) { if (on) Of(Capture.Monitors.Current.First(m => m.Primary).Device).Add(now, pretend(now)); timer.Wait(Every); continue; }
+                if (Pretend is { } pretend) { if (on && Capture.Monitors.Current.FirstOrDefault(m => m.Primary) is { } p) Of(p.Device).Add(now, pretend(now)); timer.Wait(Every); continue; }
 #endif
                 var front = on ? tracker.Front : null;
                 if (front != null && Win32.GetForegroundWindow() != front.Window) front = null;

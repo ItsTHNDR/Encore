@@ -619,7 +619,7 @@ sealed class EditorPage : ClipCanvas
                 Write(g, label, Theme.Small, v == 0 ? Theme.Text3 : Theme.TextMain, new Rectangle(x + S(34), y, w - S(90), S(20)));
                 Write(g, v == 0 ? "Off" : $"{v * 100:0}%", Theme.Small, Theme.Text2, new Rectangle(x, y, w, S(20)), Theme.Right);
                 Slider(g, "volume:" + label, new Rectangle(x + S(26), y + S(18), w - S(20), S(24)), v / most, k => { muted.Remove(name); var n = Math.Round(k * most * 20) / 20; volume[name] = Math.Abs(n - 1) < 0.04 * most ? 1 : n; Volumes(); }, mark: 1 / most);
-                y += S(44);
+                y += S(41);
             }
             if (p.Sounds.Count == 0) { Write(g, "Nothing to hear in this clip", Theme.Small, Theme.Text2, new Rectangle(x, y, w, S(24))); y += S(28); }
             else Loud(Everything, "Everything", 3);
@@ -641,11 +641,11 @@ sealed class EditorPage : ClipCanvas
         y += S(28);
         Slider(g, "zoom", new Rectangle(x - S(8), y, w - S(38), S(24)), Math.Log(ZoomedBy) / Math.Log(MostZoom), v => ZoomTo(MathF.Pow(MostZoom, (float)v), new(video.X + video.Width / 2, video.Y + video.Height / 2)));
         Write(g, $"{ZoomedBy * 100:0}%", Theme.Small, Theme.Text2, new Rectangle(x, y, w, S(24)), Theme.Right);
-        y += S(38);
+        y += S(34);
 
         Write(g, "Crop", Theme.Strong, Theme.TextMain, new Rectangle(x, y, w, S(24)));
         y += S(30);
-        y = Chips(g, "shape", x, y, w, 3, [.. Shapes.Select(s => s.Name)], Array.FindIndex(Shapes, s => s.Name == shape), i => Shape(Shapes[i].Name)) + S(14);
+        y = Chips(g, "shape", x, y, w, 3, [.. Shapes.Select(s => s.Name)], Array.FindIndex(Shapes, s => s.Name == shape), i => Shape(Shapes[i].Name)) + S(10);
 
         if (player != null)
         {
@@ -846,8 +846,8 @@ sealed class EditorPage : ClipCanvas
     /// <summary>A few changes, for a picture of the page with something going on.</summary>
     public void Try(string what)
     {
-        if (what == "editor") { SetStart(2.4); SetEnd(9.7); muted.Add("Mic"); volume["Discord"] = 0.6; maxBytes = 10_000_000; Volumes(); player!.Seek(4.6); }
-        if (what is "keys" or "zoomed") player!.Seek(6.4);
+        if (what == "editor") { SetStart(2.4); SetEnd(9.7); muted.Add("Mic"); volume["Discord"] = 0.6; maxBytes = 10_000_000; Volumes(); player!.Seek(4.7); }
+        if (what is "overlay" or "zoomed") player!.Seek(9);
         if (what == "zoomed") ZoomTo(2.6f, new(video.X + video.Width * 0.62f, video.Y + video.Height * 0.4f));
         if (what is "vertical" or "picture") { Shape(what == "vertical" ? "9:16" : "1:1"); if (what == "vertical") Shape("4:3"); player?.Seek(3); }
     }
