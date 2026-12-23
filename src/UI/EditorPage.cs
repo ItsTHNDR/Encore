@@ -33,6 +33,7 @@ sealed class EditorPage : ClipCanvas
     CancellationTokenSource? saving;
     double progress;
 
+    public ClipPlayer? Player => player;
     public bool Busy => saving != null;
     /// <summary>It's decided: no more questions about unsaved changes.</summary>
     public bool Leaving { get; set; }
@@ -663,8 +664,6 @@ sealed class EditorPage : ClipCanvas
     }
 
 #if SELFTEST
-    public ClipPlayer? Player => player;
-
     /// <summary>A few changes, for a picture of the page with something going on.</summary>
     public void Try(string what)
     {
