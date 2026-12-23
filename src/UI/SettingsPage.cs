@@ -90,9 +90,11 @@ sealed class SettingsPage : Canvas
         y += S(28);
 
         var others = monitors.Where(m => !m.Primary).ToList();
-        Section(g, "Other monitors", 0, S(RowHeight) * (s.OtherMonitors ? 5 : 1));
+        bool filmed = s.OtherMonitors || others.Count > 0;   // the second monitor's own key records it even if it's not in the replays
+        Section(g, "Other monitors", 0, S(RowHeight) * ((s.OtherMonitors ? 2 : 1) + (filmed ? 4 : 0)));
         Switch(g, "others", "Record my other monitors too", others.Count == 0 && monitors.Count > 0 ? "No other monitor is connected right now" : "Each one gets its own video file. Needs more memory and graphics power", s.OtherMonitors, (a, v) => a.OtherMonitors = v);
-        if (s.OtherMonitors) Video(g, "other", s.Others, others.FirstOrDefault(), a => a.Others);
+        if (s.OtherMonitors) Switch(g, "one-key", others.Count > 1 ? "One key for all monitors" : "One key for both monitors", s.OneKey ? "The normal keys save and record all of them at once" : "The normal keys only do the main monitor. The second one has its own, see Keybinds", s.OneKey, (a, v) => a.OneKey = v);
+        if (filmed) Video(g, "other", s.Others, others.FirstOrDefault(), a => a.Others);
         y += S(28);
 
         Section(g, "Sound", 0, S(RowHeight) * (s.Mic ? 4 : 2));

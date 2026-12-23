@@ -21,10 +21,16 @@ public sealed class EngineStatus
     public long DiskBytes { get; set; }
     /// <summary>What doesn't fit in this much memory goes to disk.</summary>
     public long MemoryLimit { get; set; }
+    /// <summary>Anything is being recorded, on any monitor.</summary>
     public bool Recording { get; set; }
+    /// <summary>All of it is paused.</summary>
     public bool Paused { get; set; }
     public double RecordedSeconds { get; set; }
     public long RecordedBytes { get; set; }
+    /// <summary>What's being recorded, the main monitor first. Monitors that were started together count as one.</summary>
+    public RecordingStatus[] Recordings { get; set; } = [];
+    /// <summary>How many monitors are connected.</summary>
+    public int Screens { get; set; }
     public bool MicOn { get; set; }
     public bool MicMuted { get; set; }
     public float MicLevel { get; set; }
@@ -37,6 +43,17 @@ public sealed class EngineStatus
     /// <summary>Goes up with every file that's saved, so the window knows there's something new.</summary>
     public int Saved { get; set; }
     public App.UpdateStatus? Update { get; set; }
+}
+
+public sealed class RecordingStatus
+{
+    /// <summary>The main monitor is in it.</summary>
+    public bool Main { get; set; }
+    /// <summary>The other monitors are in it.</summary>
+    public bool Side { get; set; }
+    public bool Paused { get; set; }
+    public double Seconds { get; set; }
+    public long Bytes { get; set; }
 }
 
 /// <summary>
@@ -57,8 +74,30 @@ public sealed class RecordingEngine : IDisposable
         public readonly List<RecordingFile> Older = [];
         public int StartedPipelines;
         public long Missing;   // since when its monitor is gone, 0 while it's there
+        long keep = 5 * Clock.Second;
+        /// <summary>How much of what it filmed stays ready.</summary>
+        public long Keep { set => Interlocked.Exchange(ref keep, value); }
 
         readonly object writing = new();
+
+        /// <summary>No new files from now on. The ones there are still take the last bit of sound, until Forget.</summary>
+        public List<RecordingFile> Take()
+        {
+            lock (writing)
+            {
+                WantFile = false;
+                lock (Older) return File is { } f ? [.. Older, f] : [.. Older];
+            }
+        }
+
+        public void Forget(List<RecordingFile> files)
+        {
+            lock (writing)
+            {
+                lock (Older) Older.RemoveAll(files.Contains);
+                if (File is { } f && files.Contains(f)) File = null;
+            }
+        }
 
         public unsafe void Video(byte* data, int size, long time, bool key, VideoFormat format)
         {
@@ -77,18 +116,21 @@ public sealed class RecordingEngine : IDisposable
                 File = engine.NewRecording(this, format);
             }
             File?.Video(p);
-            if (key) Buffer.TrimBefore(time - engine.keep);
+            if (key) Buffer.TrimBefore(time - Interlocked.Read(ref keep));
             if (engine.memory.Overflowing) Buffer.DropOldest();
         }
     }
 
-    sealed class Session
+    /// <summary>One recording: of the main monitor, of the other ones, or of all of them at once.</summary>
+    sealed class Session(bool main, bool side)
     {
-        public DateTime StartedAt = DateTime.Now;
+        public readonly bool Main = main;
+        public volatile bool Side = side;
+        public bool Has(Channel c) => c.Main ? Main : Side;
         public long Start = Clock.Now, PausedAt = long.MinValue, PausedTotal;
-        public string App = Library.DesktopFolder;
-        public bool Stopping;
-        public readonly List<string> Done = [];   // files that had to end earlier
+        public volatile bool Stopping;
+        public readonly List<(string Path, bool Main)> Done = [];   // files that had to end earlier
+        public readonly List<Task> Ending = [];                     // and the ones that are just doing that
         public bool Paused => PausedAt != long.MinValue;
         public long Length => (Paused ? PausedAt : Clock.Now) - Start - PausedTotal;
     }
@@ -103,10 +145,10 @@ public sealed class RecordingEngine : IDisposable
     volatile Channel[] channels = [];
     volatile AudioEngine? audio;
     volatile AppSettings settings;
-    volatile Session? session;
+    volatile Session[] sessions = [];
     long keep;
     int saving;
-    long lastSave = long.MinValue / 2, lastRound = Clock.Now;
+    long lastSave = long.MinValue / 2, lastSideSave = long.MinValue / 2, lastRound = Clock.Now;
     string? shownProblem;
 
     /// <summary>Raised on a background thread.</summary>
@@ -125,14 +167,19 @@ public sealed class RecordingEngine : IDisposable
 
     // ---- what should be running ----
 
-    bool Needed => settings.ReplayOn || session != null;
+    /// <summary>The recording the main monitor (or the other ones) is in right now, if any.</summary>
+    Session? Of(bool main) => sessions.FirstOrDefault(s => main ? s.Main : s.Side);
+    /// <summary>Whether the main monitor (or the other ones) is in Instant Replay.</summary>
+    bool Kept(bool main) => settings.ReplayOn && (main || settings.OtherMonitors);
+    bool Needed(bool main) => Kept(main) || Of(main) != null;
+    long Reach(bool main) => Kept(main) ? (long)(settings.ReplayMinutes * 60 * Clock.Second) : 5 * Clock.Second;
     const long Grace = 20 * Clock.Second;
 
     /// <summary>Starts and stops filming so it matches the settings and the monitors that exist. Hold the lock.</summary>
     void Arrange()
     {
         var s = settings;
-        Interlocked.Exchange(ref keep, s.ReplayOn ? (long)(s.ReplayMinutes * 60 * Clock.Second) : 5 * Clock.Second);
+        Interlocked.Exchange(ref keep, Math.Max(Reach(true), Reach(false)));
         var there = Monitors.Current;
         long now = Clock.Now;
 
@@ -141,12 +188,14 @@ public sealed class RecordingEngine : IDisposable
         foreach (var c in channels)
             if (there.All(m => m.Device != c.Device)) { if (c.Missing == 0) c.Missing = now; }
             else if (c.Missing != 0) { c.Missing = 0; c.Pipeline?.Retry(); }
-        var next = channels.Where(c => Needed && c.Missing != 0 && now - c.Missing < Grace && (c.Main || s.OtherMonitors)).ToList();
+        var next = channels.Where(c => Needed(c.Main) && c.Missing != 0 && now - c.Missing < Grace).ToList();
         bool mainIsAway = next.Any(c => c.Main);
-        foreach (var m in there)
+        foreach (var (m, main) in there.SelectMany(m => new[] { (m, true), (m, false) }))
         {
-            bool main = m.Primary && !mainIsAway;
-            if (!Needed || !main && !s.OtherMonitors) continue;
+            // Without its main monitor Windows makes another one the main one. If that one is just being recorded as the
+            // second one, it stays that until the recording ends.
+            bool fits = main ? m.Primary && !mainIsAway : !m.Primary || mainIsAway || channels.Any(x => x.Device == m.Device && !x.Main && x.WantFile);
+            if (!fits || !Needed(main)) continue;
             var c = channels.FirstOrDefault(x => x.Device == m.Device && x.Main == main) ?? new Channel(this, m.Device, main, memory);
             var v = (main ? s.Main : s.Others).With(s.Cursor);
             if (c.Pipeline == null || c.Pipeline.Settings != v)
@@ -155,7 +204,8 @@ public sealed class RecordingEngine : IDisposable
                 c.Pipeline = new VideoPipeline(m.Device, v, c);
                 c.StartedPipelines++;
             }
-            if (session != null) c.WantFile = true;
+            c.Keep = Reach(main);
+            if (Of(main) is { Stopping: false }) c.WantFile = true;
             next.Add(c);
         }
         var gone = channels.Except(next).ToArray();
@@ -163,13 +213,14 @@ public sealed class RecordingEngine : IDisposable
         foreach (var c in gone)
         {
             c.Pipeline?.Dispose();
-            if (c.File != null || c.Older.Count > 0) FinishFiles(c, Clock.Now, session, "monitor gone");
+            if (c.File != null || c.Older.Count > 0) FinishFiles(c, Clock.Now, Of(c.Main), "monitor gone");
             c.Buffer.Dispose();
         }
-        if (Needed && audio == null) { audio = NewAudio(); }
-        else if (!Needed && audio != null) { audio.Dispose(); audio = null; sound.Clear(); }
+        bool listen = Needed(true) || Needed(false);
+        if (listen && audio == null) { audio = NewAudio(); }
+        else if (!listen && audio != null) { audio.Dispose(); audio = null; sound.Clear(); }
         else audio?.Apply(s.ForAudio());
-        if (audio is { } listening) listening.Busy = session != null;
+        if (audio is { } listening) listening.Busy = sessions.Length > 0;
     }
 
     AudioEngine NewAudio()
@@ -193,11 +244,10 @@ public sealed class RecordingEngine : IDisposable
     {
         lock (gate)
         {
-            bool was = settings.ReplayOn;
             settings = s;
             if (audio is { } a) a.MicMuted = s.MicMuted;
             Arrange();
-            if (was && !s.ReplayOn) foreach (var c in channels) c.Buffer.TrimBefore(Clock.Now - 5 * Clock.Second);
+            foreach (var c in channels) if (!Kept(c.Main)) c.Buffer.TrimBefore(Clock.Now - 5 * Clock.Second);
         }
     }
 
@@ -274,15 +324,17 @@ public sealed class RecordingEngine : IDisposable
                         }
                 }
 
-                if (session is { Stopping: false })
+                foreach (var s in sessions)
                 {
-                    var bad = channels.Select(c => c.File).FirstOrDefault(f => f is { OutOfSpace: true } or { Failed: not null });
+                    if (s.Stopping) continue;
+                    var bad = channels.Where(s.Has).Select(c => c.File).FirstOrDefault(f => f is { OutOfSpace: true } or { Failed: not null });
                     if (bad != null)
                     {
                         Log.Write($"Recording has to end: {(bad.OutOfSpace ? "drive full" : bad.Failed!.Message)}");
                         Tell(new(NoticeKind.Problem, bad.OutOfSpace ? "Drive almost full" : "Can't write to the drive", "Recording stopped and saved"));
-                        StopRecording();
+                        Stop(s);
                     }
+                    else if (!s.Main && !channels.Any(s.Has)) { Log.Write("The second monitor is gone, so its recording ends"); Stop(s); }
                 }
 
                 var problem = Problem;
@@ -314,13 +366,26 @@ public sealed class RecordingEngine : IDisposable
 
     // ---- Instant Replay ----
 
-    /// <summary>Saves the last minutes. Returns the files when they're written. Safe to call from anywhere.</summary>
-    public Task<List<string>> SaveReplay()
+    static bool SecondMonitor => Monitors.Current.Any(m => !m.Primary);
+    void NoSecondMonitor() => Tell(new(NoticeKind.Problem, "There's no second monitor", "Only your main one is connected"));
+
+    /// <summary>
+    /// Saves the last minutes: of the main monitor, and of the other ones too if one key is for all. side: only of the
+    /// other ones. Returns the files when they're written. Safe to call from anywhere.
+    /// </summary>
+    public Task<List<string>> SaveReplay(bool side = false)
     {
         long to = Clock.Now;
         var when = DateTime.Now;
-        if (!settings.ReplayOn) { Tell(new(NoticeKind.Problem, "Instant Replay is off", "Turn it on in Encore first")); return Task.FromResult(new List<string>()); }
-        if (to - Interlocked.Exchange(ref lastSave, to) < Clock.Second) return Task.FromResult(new List<string>());   // key bounced
+        var nothing = Task.FromResult(new List<string>());
+        if (!settings.ReplayOn) { Tell(new(NoticeKind.Problem, "Instant Replay is off", "Turn it on in Encore first")); return nothing; }
+        if (to - (side ? Interlocked.Exchange(ref lastSideSave, to) : Interlocked.Exchange(ref lastSave, to)) < Clock.Second) return nothing;   // key bounced
+        if (side && !channels.Any(c => !c.Main))
+        {
+            if (!SecondMonitor) NoSecondMonitor();
+            else Tell(new(NoticeKind.Problem, "Your second monitor isn't kept", "Turn on \"Record my other monitors too\" in Settings"));
+            return nothing;
+        }
         Interlocked.Increment(ref saving);
         return Task.Run(() =>
         {
@@ -333,8 +398,9 @@ public sealed class RecordingEngine : IDisposable
                 WaitFor(() => sound.NewestTime >= to, 1500);
                 double length = 0;
                 string app = "";
-                foreach (var c in channels)
+                foreach (var c in channels.Where(c => Kept(c.Main) && (side ? !c.Main : c.Main || s.OneKey)))
                 {
+                    bool first = files.Count == 0;
                     WaitFor(() => c.Buffer.NewestTime >= to - Clock.Second / 30, 500);
                     var video = c.Buffer.Take(from, to);
                     if (video.Length == 0) continue;
@@ -342,21 +408,21 @@ public sealed class RecordingEngine : IDisposable
                     try
                     {
                         var id = tracker.Decide(c.Device, video[0].Time, to, false);
-                        if (c.Main || app == "") app = id.Name;
+                        if (first) app = id.Name;
                         foreach (var (tracks, _, _) in ClipBuilder.Build(video, audio, Sounds(s), to))
                         {
                             if (tracks[0].Seconds < 0.5 && files.Count > 0) continue;
                             var path = s.NewFile(ClipKind.Replay, id.Name, when, c.Main ? null : Monitors.Current.FirstOrDefault(m => m.Device == c.Device)?.Number ?? 2);
                             Mp4Writer.Write(path, tracks, when);
                             files.Add(path);
-                            if (c.Main) length = Math.Max(length, tracks[0].Seconds);
+                            if (first) length = Math.Max(length, tracks[0].Seconds);
                         }
                     }
                     finally { PacketBuffer.Release(video); PacketBuffer.Release(audio); }
                 }
                 slow.Change(Timeout.Infinite, Timeout.Infinite);
                 if (files.Count == 0) Tell(new(NoticeKind.Problem, "Nothing to save yet", "Instant Replay just started"));
-                else Tell(new(NoticeKind.ReplaySaved, "Replay saved", $"{Short(length)} \u00b7 {app}", files[0]));
+                else Tell(new(NoticeKind.ReplaySaved, side ? "Second monitor saved" : "Replay saved", $"{Short(length)} \u00b7 {app}", files[0]));
             }
             catch (Exception e)
             {
@@ -397,9 +463,9 @@ public sealed class RecordingEngine : IDisposable
 
     // ---- Recorder ----
 
-    RecordingFile NewRecording(Channel c, VideoFormat f)
+    RecordingFile? NewRecording(Channel c, VideoFormat f)
     {
-        var now = session!;
+        if (Of(c.Main) is not { Stopping: false } now) return null;
         var app = tracker.Latest(c.Device).Name;
         var path = settings.NewFile(ClipKind.Recording, app, DateTime.Now, c.Main ? null : Monitors.Current.FirstOrDefault(m => m.Device == c.Device)?.Number ?? 2);
         var file = new RecordingFile(path, f, Sounds(settings));
@@ -407,35 +473,66 @@ public sealed class RecordingEngine : IDisposable
         return file;
     }
 
-    public bool Recording => session is { Stopping: false };
+    public bool Recording => sessions.Any(s => !s.Stopping);
 
-    public void ToggleRecording() { if (session == null) StartRecording(); else StopRecording(); }   // while one is being finished, both do nothing
+    // While a recording is being finished, its key does nothing
 
-    public void StartRecording()
+    /// <summary>The normal key: the main monitor, and the other ones with it if one key is for all.</summary>
+    public void ToggleRecording() { if (Of(true) is { } s) Stop(s); else StartRecording(); }
+    public void StartRecording() => Start(true, settings.OneKey && settings.OtherMonitors);
+
+    /// <summary>The second monitor's own key. Also ends just its part of a recording of all monitors.</summary>
+    public void ToggleSideRecording()
+    {
+        Session? s;
+        lock (gate) { s = Of(false); if (s is { Main: true, Stopping: false }) s = Split(s); }
+        if (s != null) Stop(s); else Start(false, true);
+    }
+
+    void Start(bool main, bool side)
     {
         lock (gate)
         {
-            if (session != null) return;
+            main &= Of(true) == null; side &= Of(false) == null;
+            if (!main && !side) return;
+            if (!main && !SecondMonitor) { NoSecondMonitor(); return; }
             foreach (var root in new[] { settings.Root(ClipKind.Recording) })
                 if (RecordingFile.Free(root) is { } free && free < RecordingFile.MinimumFree) { Tell(new(NoticeKind.Problem, "Drive almost full", "Free up some space to record")); return; }
-            session = new Session();
+            var s = new Session(main, side);
+            sessions = [.. sessions, s];
             Arrange();
-            foreach (var c in channels) { c.WantFile = true; c.Pipeline?.RequestKey(); }
+            foreach (var c in channels.Where(s.Has)) { c.WantFile = true; c.Pipeline?.RequestKey(); }
         }
-        Tell(new(NoticeKind.RecordingStarted, "Recording"));
+        Tell(new(NoticeKind.RecordingStarted, main ? "Recording" : "Recording the second monitor"));
     }
 
-    public Task<List<string>> StopRecording()
+    /// <summary>Takes the other monitors out of a recording of all of them, so theirs can end on its own. Hold the lock.</summary>
+    Session Split(Session s)
     {
-        Session? s;
+        var part = new Session(false, true) { Start = s.Start, PausedAt = s.PausedAt, PausedTotal = s.PausedTotal };
+        lock (s.Done)
+        {
+            part.Done.AddRange(s.Done.Where(d => !d.Main));
+            part.Ending.AddRange(s.Ending);
+            s.Done.RemoveAll(d => !d.Main);
+        }
+        sessions = [.. sessions, part];
+        s.Side = false;   // from here on they're found in the new one
+        return part;
+    }
+
+    /// <summary>Ends everything that's being recorded.</summary>
+    public Task<List<string>> StopRecording() => Task.WhenAll(sessions.Select(Stop)).ContinueWith(t => t.Result.SelectMany(l => l).ToList());
+
+    Task<List<string>> Stop(Session s)
+    {
         Channel[] all;
         long to = Clock.Now;
         lock (gate)
         {
-            s = session;
-            if (s == null || s.Stopping) return Task.FromResult(new List<string>());
+            if (s.Stopping) return Task.FromResult(new List<string>());
             s.Stopping = true;
-            all = channels;
+            all = [.. channels.Where(s.Has)];
         }
         Interlocked.Increment(ref saving);
         return Task.Run(() =>
@@ -444,40 +541,38 @@ public sealed class RecordingEngine : IDisposable
             try
             {
                 WaitFor(() => all.All(c => c.Buffer.NewestTime >= to - Clock.Second / 30), 500);
-                var work = all.Select(c => { c.WantFile = false; return (Channel: c, Files: TakeFiles(c)); }).ToList();
-                foreach (var (c, list) in work) files.AddRange(Finish(c, list, to, s));
-                foreach (var c in all) c.File = null;
-                lock (gate) { session = null; Arrange(); }
-                lock (s.Done) files.AddRange(s.Done);
+                var work = all.Select(c => (Channel: c, Files: c.Take())).ToList();
+                foreach (var (c, list) in work) { files.AddRange(Finish(c, list, to, s)); c.Forget(list); }
+                Task[] ending;
+                lock (s.Done) ending = [.. s.Ending];
+                Task.WaitAll(ending, 10_000);
+                Over(s);
+                lock (s.Done) files.AddRange(s.Done.Select(d => d.Path));
                 if (files.Count == 0) Tell(new(NoticeKind.Problem, "Nothing was recorded", ""));
-                else Tell(new(NoticeKind.RecordingSaved, "Recording saved", $"{Short(s.Length / 1e7 - (Clock.Now - to) / 1e7)} \u00b7 {Path.GetFileName(Path.GetDirectoryName(files[0]))}", files[0]));
+                else Tell(new(NoticeKind.RecordingSaved, s.Main ? "Recording saved" : "Second monitor's recording saved", $"{Short(s.Length / 1e7 - (Clock.Now - to) / 1e7)} \u00b7 {Path.GetFileName(Path.GetDirectoryName(files[0]))}", files[0]));
             }
             catch (Exception e)
             {
                 Log.Error("Finishing the recording", e);
                 Tell(new(NoticeKind.Problem, "The recording didn't finish cleanly", "Encore repairs it at the next start"));
-                lock (gate) { session = null; Arrange(); }
+                foreach (var c in all) c.Forget(c.Take());
+                Over(s);
             }
             finally { Interlocked.Decrement(ref saving); }
             return files;
         });
     }
 
-    static List<RecordingFile> TakeFiles(Channel c)
-    {
-        var l = new List<RecordingFile>();
-        lock (c.Older) { l.AddRange(c.Older); c.Older.Clear(); }
-        if (c.File is { } f) l.Add(f);
-        return l;
-    }
+    void Over(Session s) { lock (gate) { sessions = [.. sessions.Where(x => x != s)]; Arrange(); } }
 
+    /// <summary>A monitor goes in the middle of a recording, so its part ends here. The rest goes on.</summary>
     void FinishFiles(Channel c, long to, Session? s, string why)
     {
         Log.Write($"Recording of {c.Device} ends: {why}");
-        c.WantFile = false;
-        var list = TakeFiles(c);
-        s ??= new Session();
-        Task.Run(() => { try { var l = Finish(c, list, to, s); lock (s.Done) s.Done.AddRange(l); } catch (Exception e) { Log.Error("Finishing the recording", e); } });
+        var list = c.Take();
+        s ??= new Session(c.Main, !c.Main);
+        var t = Task.Run(() => { try { var l = Finish(c, list, to, s); lock (s.Done) s.Done.AddRange(l.Select(f => (f, c.Main))); } catch (Exception e) { Log.Error("Finishing the recording", e); } });
+        lock (s.Done) s.Ending.Add(t);
     }
 
     List<string> Finish(Channel c, List<RecordingFile> list, long to, Session s)
@@ -507,25 +602,31 @@ public sealed class RecordingEngine : IDisposable
         return done;
     }
 
+    /// <summary>Pauses whatever is being recorded. If all of it is paused already, it goes on.</summary>
     public void TogglePause()
     {
         Notice n;
         lock (gate)
         {
-            if (session is not { Stopping: false } s) return;
+            var all = sessions.Where(s => !s.Stopping).OrderByDescending(s => s.Main).ToList();
+            var running = all.Where(s => !s.Paused).ToList();
+            if (all.Count == 0) return;
             long now = Clock.Now;
-            if (s.Paused)
-            {
-                s.PausedTotal += now - s.PausedAt;
-                s.PausedAt = long.MinValue;
-                foreach (var c in channels) { c.File?.Resume(now); c.Pipeline?.RequestKey(); }
-                n = new(NoticeKind.RecordingResumed, "Recording again");
-            }
-            else
+            foreach (var s in running)
             {
                 s.PausedAt = now;
-                foreach (var c in channels) c.File?.Pause(now);
-                n = new(NoticeKind.RecordingPaused, "Recording paused", Short(s.Length / 1e7));
+                foreach (var c in channels.Where(s.Has)) c.File?.Pause(now);
+            }
+            if (running.Count > 0) n = new(NoticeKind.RecordingPaused, "Recording paused", Short(running[0].Length / 1e7));
+            else
+            {
+                foreach (var s in all)
+                {
+                    s.PausedTotal += now - s.PausedAt;
+                    s.PausedAt = long.MinValue;
+                    foreach (var c in channels.Where(s.Has)) { c.File?.Resume(now); c.Pipeline?.RequestKey(); }
+                }
+                n = new(NoticeKind.RecordingResumed, "Recording again");
             }
         }
         Tell(n);
@@ -591,17 +692,21 @@ public sealed class RecordingEngine : IDisposable
         var a = audio;
         var main = channels.FirstOrDefault(c => c.Main);
         long oldest = main?.Buffer.OldestTime ?? long.MaxValue, newest = main?.Buffer.NewestTime ?? long.MinValue;
-        var rec = session;
+        var all = channels;
+        var on = sessions.Where(r => !r.Stopping).OrderByDescending(r => r.Main).Select(r => new RecordingStatus
+        {
+            Main = r.Main, Side = r.Side && all.Any(c => !c.Main), Paused = r.Paused, Seconds = r.Length / 1e7, Bytes = all.Where(r.Has).Sum(c => c.File?.Bytes ?? 0),
+        }).ToArray();
         return new EngineStatus
         {
             ReplayOn = s.ReplayOn, ReplayLimit = s.ReplayMinutes * 60,
             ReplaySeconds = s.ReplayOn && newest > oldest ? Math.Min((newest - oldest) / 1e7, s.ReplayMinutes * 60) : 0,
             MemoryBytes = memory.InMemory, DiskBytes = memory.OnDisk, MemoryLimit = memory.Limit,
-            Recording = rec is { Stopping: false }, Paused = rec?.Paused ?? false, RecordedSeconds = (rec?.Length ?? 0) / 1e7,
-            RecordedBytes = channels.Sum(c => c.File?.Bytes ?? 0),
+            Recording = on.Length > 0, Paused = on.Length > 0 && on.All(r => r.Paused), RecordedSeconds = on.FirstOrDefault()?.Seconds ?? 0,
+            RecordedBytes = on.Sum(r => r.Bytes), Recordings = on, Screens = Monitors.Current.Count,
             MicOn = s.Mic, MicMuted = s.MicMuted, MicLevel = a?.Levels[AudioEngine.Mic] ?? 0, MicName = a?.MicName, MicProblem = a?.MicProblem,
             Problem = Problem, App = main == null ? "" : tracker.Latest(main.Device).Name,
-            Monitors = [.. channels.Select(c => c.Device)], Saving = saving, Saved = saved,
+            Monitors = [.. all.Select(c => c.Device)], Saving = saving, Saved = saved,
         };
     }
 
@@ -614,7 +719,7 @@ public sealed class RecordingEngine : IDisposable
         if (stop.WaitOne(0)) return;
         stop.Set();
         keeper.Join(3000);
-        if (session != null) StopRecording().Wait(15000);
+        StopRecording().Wait(15000);
         for (int i = 0; i < 300 && Volatile.Read(ref saving) > 0; i++) Thread.Sleep(100);   // let a save finish
         lock (gate)
         {

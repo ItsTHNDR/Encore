@@ -22,7 +22,7 @@ public sealed class Host : ApplicationContext
     readonly Ipc.Server server;
     readonly Heart heart = new();
     readonly System.Windows.Forms.Timer second = new() { Interval = 1000 };
-    readonly ToolStripMenuItem update, save, record, pause, shot, mute, replay;
+    readonly ToolStripMenuItem update, save, saveOther, record, recordOther, pause, shot, mute, replay;
     AppSettings settings;
     Process? guard;
     Logo.Look look = (Logo.Look)(-1);
@@ -68,7 +68,9 @@ public sealed class Host : ApplicationContext
         update = Item("Update", () => GetUpdate(false));
         menu.Items.Add(new ToolStripSeparator());
         save = Item("Save replay", () => Do(Command.SaveReplay));
+        saveOther = Item("Save only the second monitor", () => Do(Command.SaveOther));
         record = Item("Start recording", () => Do(Command.Record));
+        recordOther = Item("Record only the second monitor", () => Do(Command.RecordOther));
         pause = Item("Pause recording", () => Do(Command.Pause));
         shot = Item("Screenshot", () => Task.Delay(350).ContinueWith(_ => Do(Command.Screenshot)));   // after the menu is gone
         mute = Item("Mute mic", () => Do(Command.MuteMic));
@@ -136,7 +138,11 @@ public sealed class Host : ApplicationContext
         if (!menu.Visible && !opening && beats > 1) return;
         save.Text = $"Save the last {RecordingEngine.Say(settings.ReplayMinutes)}";
         save.Enabled = s.ReplayOn;
-        record.Text = s.Recording ? "Stop recording" : "Start recording";
+        saveOther.Visible = s.Screens > 1 && s.ReplayOn && settings.OtherMonitors;
+        bool side = s.Recordings.Any(r => r.Side);
+        record.Text = s.Recordings.Any(r => r.Main) ? "Stop recording" : "Start recording";
+        recordOther.Text = side ? "Stop recording the second monitor" : "Record only the second monitor";
+        recordOther.Visible = side || s.Screens > 1;
         pause.Text = s.Paused ? "Resume recording" : "Pause recording";
         pause.Enabled = s.Recording;
         mute.Text = s.MicMuted ? "Unmute mic" : "Mute mic";
@@ -145,7 +151,7 @@ public sealed class Host : ApplicationContext
         update.Visible = Updates.IsNewer(newest.Version);
         update.Enabled = got == null;
         update.Text = got != null ? $"Getting Encore {newest.Version}..." : $"Update to {newest.Version}";
-        foreach (var (i, c) in new[] { (save, Command.SaveReplay), (record, Command.Record), (pause, Command.Pause), (shot, Command.Screenshot), (mute, Command.MuteMic), (replay, Command.ReplayOnOff) })
+        foreach (var (i, c) in new[] { (save, Command.SaveReplay), (record, Command.Record), (pause, Command.Pause), (shot, Command.Screenshot), (mute, Command.MuteMic), (replay, Command.ReplayOnOff), (saveOther, Command.SaveOther), (recordOther, Command.RecordOther) })
             i.ShortcutKeyDisplayString = KeyCombo.For(settings, c).ToString();
     }
 
@@ -156,7 +162,9 @@ public sealed class Host : ApplicationContext
         {
             case Command.SaveReplay: engine.SaveReplay(); break;
             case Command.Screenshot: engine.TakeScreenshot(); break;
+            case Command.SaveOther: engine.SaveReplay(true); break;
             case Command.Record: Task.Run(engine.ToggleRecording); break;
+            case Command.RecordOther: Task.Run(engine.ToggleSideRecording); break;
             case Command.Pause: engine.TogglePause(); break;
             case Command.MuteMic: ui.BeginInvoke(() => Mute(!settings.MicMuted)); break;
             case Command.ReplayOnOff: ui.BeginInvoke(() => Replay(!settings.ReplayOn)); break;
@@ -214,6 +222,8 @@ public sealed class Host : ApplicationContext
             case "keys": return On(() => { keys.Enable(a.On ?? true, settings); return new Answer { Taken = keys.Taken }; });   // off while a new key is being picked
             case "save": Do(Command.SaveReplay); break;
             case "record": Do(Command.Record); break;
+            case "save-other": Do(Command.SaveOther); break;
+            case "record-other": Do(Command.RecordOther); break;
             case "pause": Do(Command.Pause); break;
             case "shot": Do(Command.Screenshot); break;
             case "mute": On(() => { Mute(a.On ?? !settings.MicMuted); return 0; }); break;

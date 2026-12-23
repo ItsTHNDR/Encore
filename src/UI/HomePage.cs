@@ -17,7 +17,7 @@ sealed class HomePage(MainWindow window, ClipStore store) : ClipCanvas(window, s
     public void Fresh()
     {
         var s = Window.Link.Status;
-        var now = (Window.Link.Alive, s.ReplayOn, s.Recording, s.Paused, s.MicOn, s.MicMuted, (s.Problem, s.MicProblem), (s.Saving > 0, s.ReplaySeconds > 0.5, s.App), (s.Update?.Version, s.Update?.Got, s.Update?.Ready, s.Update?.Problem));
+        var now = (Window.Link.Alive, s.ReplayOn, string.Join(' ', s.Recordings.Select(r => (r.Main, r.Side, r.Paused))), s.Screens, s.MicOn, s.MicMuted, (s.Problem, s.MicProblem), (s.Saving > 0, s.ReplaySeconds > 0.5, s.App), (s.Update?.Version, s.Update?.Got, s.Update?.Ready, s.Update?.Problem));
         if (now.Equals(shape) && moving > 0) Invalidate(new Rectangle(0, 0, Width, moving));
         else { shape = now; Invalidate(); }
     }
@@ -135,8 +135,15 @@ sealed class HomePage(MainWindow window, ClipStore store) : ClipCanvas(window, s
         var label = s.Saving > 0 ? "Saving..." : $"Save the last {length}";
         int sw = Math.Max(S(170), ButtonWidth(label, "x"));
         Button(g, "save", new Rectangle(x, by, sw, S(38)), label, () => Window.Link.Do("save"), Look.Primary, Glyphs.Save, on && have > 0.5);
+        if (on && s.Screens > 1 && set.OtherMonitors)
+        {
+            Button(g, "save-other", new Rectangle(x + sw + S(8), by, S(38), S(38)), "", () => Window.Link.Do("save-other"), Look.Normal, Glyphs.Monitor, tip: Tip("Save only the second monitor", set, Command.SaveOther));
+            sw += S(46);
+        }
         KeyCaps(g, KeyCombo.For(set, Command.SaveReplay).ToString(), x + w, by + S(7), S(24), right: true, room: w - sw - S(10));
     }
+
+    static string Tip(string what, AppSettings set, Command c) => KeyCombo.For(set, c) is { Empty: false } k ? $"{what}: {k}" : what;
 
     /// <summary>What it takes once it's full, going by the last minutes. Rounded, so it doesn't change all the time.</summary>
     static string Takes(EngineStatus s, double more)
@@ -150,26 +157,53 @@ sealed class HomePage(MainWindow window, ClipStore store) : ClipCanvas(window, s
     {
         Card(g, r);
         int x = r.X + S(20), w = r.Width - S(40), y = r.Y + S(18);
-        bool on = s.Recording && alive;
-        Badge(g, x, y, Glyphs.Video, on ? s.Paused ? Theme.Warning : Theme.Red : Theme.Red);
+        // The second monitor can be in the same recording, or have one of its own
+        var main = alive ? s.Recordings.FirstOrDefault(t => t.Main) : null;
+        var side = alive ? s.Recordings.FirstOrDefault(t => t.Side) : null;
+        bool on = main != null, any = main != null || side != null;
+        var about = main == null ? side == null ? "Records from when you start until you stop" : "Not recording the main monitor"
+            : main.Paused ? "Paused, nothing is being recorded" : !main.Side ? "Recording" : s.Screens > 2 ? "Recording all monitors" : "Recording both monitors";
+        Badge(g, x, y, Glyphs.Video, any && s.Paused ? Theme.Warning : Theme.Red);
         Write(g, "Recorder", Theme.Heading, Theme.TextMain, new Rectangle(x + S(54), y - S(1), w - S(60), S(24)));
-        Write(g, !on ? "Records from when you start until you stop" : s.Paused ? "Paused, nothing is being recorded" : "Recording", Theme.Small, on && !s.Paused ? Theme.Red : Theme.Text2, new Rectangle(x + S(54), y + S(21), w - S(60), S(20)));
+        Write(g, about, Theme.Small, main is { Paused: false } ? Theme.Red : Theme.Text2, new Rectangle(x + S(54), y + S(21), w - S(60), S(20)));
 
         y += S(60);
-        var time = Length(Math.Floor(on ? s.RecordedSeconds : 0));
+        var time = Length(Math.Floor(main?.Seconds ?? 0));
         int bw = WidthOf(time, Theme.Big);
-        Write(g, time, Theme.Big, !on ? Theme.Text3 : s.Paused ? Theme.Warning : Theme.TextMain, new Rectangle(x, y, bw + S(8), S(40)));
-        if (on) Write(g, Bytes(s.RecordedBytes), Theme.Body, Theme.Text2, new Rectangle(x + bw + S(12), y + S(8), w / 2, S(30)));
+        Write(g, time, Theme.Big, main == null ? Theme.Text3 : main.Paused ? Theme.Warning : Theme.TextMain, new Rectangle(x, y, bw + S(8), S(40)));
+        if (main != null) Write(g, Bytes(main.Bytes), Theme.Body, Theme.Text2, new Rectangle(x + bw + S(12), y + S(8), w / 2, S(30)));
         y += S(52);
-        Paragraph(g, "Pause cuts that part out of the video. It never touches Instant Replay, and a crash or power cut won't lose what's recorded so far.", Theme.Small, Theme.Text2, x, y, w);
+        if (side is not { Main: false }) Paragraph(g, "Pause cuts that part out of the video. It never touches Instant Replay, and a crash or power cut won't lose what's recorded so far.", Theme.Small, Theme.Text2, x, y, w);
+        else
+        {
+            var strip = new Rectangle(x, y, w, S(46));
+            Theme.Fill(g, Theme.Field, strip, S(9));
+            using (var dot = new SolidBrush(side.Paused ? Theme.Warning : Theme.Red)) g.FillEllipse(dot, strip.X + S(14), strip.Y + S(19), S(8), S(8));
+            int stop = ButtonWidth("Stop");
+            Button(g, "record-other", new Rectangle(strip.Right - stop - S(7), strip.Y + S(7), stop, S(32)), "Stop", () => Window.Link.Do("record-other"), tip: Tip("Stop and save the second monitor", set, Command.RecordOther));
+            int room = strip.Width - S(32) - stop - S(16);
+            string name = s.Screens > 2 ? "Other monitors" : "Second monitor", state = $"{(side.Paused ? "Paused at " : "")}{Length(Math.Floor(side.Seconds))}, {Bytes(side.Bytes)}";
+            Write(g, name, Theme.SmallStrong, Theme.TextMain, new Rectangle(strip.X + S(32), strip.Y + S(5), room, S(19)));
+            Write(g, state, Theme.Small, Theme.Text2, new Rectangle(strip.X + S(32), strip.Y + S(23), room, S(19)));
+        }
 
         int by = r.Bottom - S(20) - S(38);
         string start = on ? "Stop and save" : "Start recording", pause = s.Paused ? "Resume" : "Pause";
-        int sw = Math.Max(S(150), ButtonWidth(start, "x")), pw = on ? ButtonWidth(pause, "x") + S(10) : 0;
+        int sw = Math.Max(S(150), ButtonWidth(start, "x"));
         Button(g, "record", new Rectangle(x, by, sw, S(38)), start, () => Window.Link.Do("record"), on ? Look.Normal : Look.Red, on ? Glyphs.Stop : Glyphs.Record, alive, tint: on ? Theme.Red : null);
-        if (on) Button(g, "pause", new Rectangle(x + sw + S(10), by, pw - S(10), S(38)), pause, () => Window.Link.Do("pause"), Look.Normal, s.Paused ? Glyphs.Play : Glyphs.Pause,
-            tip: KeyCombo.For(set, Command.Pause) is { Empty: false } k ? $"{pause}: {k}" : null);
-        KeyCaps(g, KeyCombo.For(set, on && s.Paused ? Command.Pause : Command.Record).ToString(), x + w, by + S(7), S(24), right: true, room: w - sw - pw - S(10));
+        if (any)
+        {
+            int pw = ButtonWidth(pause, "x");
+            Button(g, "pause", new Rectangle(x + sw + S(8), by, pw, S(38)), pause, () => Window.Link.Do("pause"), Look.Normal, s.Paused ? Glyphs.Play : Glyphs.Pause, tip: Tip(pause, set, Command.Pause));
+            sw += pw + S(8);
+        }
+        if (alive && s.Screens > 1 && side is not { Main: false })
+        {
+            Button(g, "record-other", new Rectangle(x + sw + S(8), by, S(38), S(38)), "", () => Window.Link.Do("record-other"), Look.Normal, Glyphs.Monitor,
+                tip: Tip(side == null ? "Record only the second monitor" : "Stop the second monitor, the main one goes on", set, Command.RecordOther), tint: side == null ? null : Theme.Red);
+            sw += S(46);
+        }
+        KeyCaps(g, KeyCombo.For(set, any && s.Paused ? Command.Pause : Command.Record).ToString(), x + w, by + S(7), S(24), right: true, room: w - sw - S(10));
     }
 
     void Mic(Graphics g, Rectangle r, EngineStatus s, AppSettings set, bool alive)

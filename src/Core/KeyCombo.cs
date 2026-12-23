@@ -4,7 +4,7 @@ using System.Text;
 namespace Encore.Core;
 
 /// <summary>What a key can do.</summary>
-public enum Command { SaveReplay, Record, Pause, Screenshot, MuteMic, ReplayOnOff }
+public enum Command { SaveReplay, Record, Pause, Screenshot, MuteMic, ReplayOnOff, SaveOther, RecordOther }
 
 /// <summary>A key or mouse button, with Ctrl, Alt, Shift or Win held.</summary>
 public readonly record struct KeyCombo(uint Mods, uint Key)
@@ -18,6 +18,7 @@ public readonly record struct KeyCombo(uint Mods, uint Key)
     {
         [Command.SaveReplay] = "Ctrl+F10", [Command.Record] = "Ctrl+F9", [Command.Pause] = "Ctrl+F8",
         [Command.Screenshot] = "Ctrl+F11", [Command.MuteMic] = "Ctrl+F7", [Command.ReplayOnOff] = "",
+        [Command.SaveOther] = "Alt+F11", [Command.RecordOther] = "Alt+F8",
     };
 
     static readonly Dictionary<uint, string> Special = new()
@@ -70,7 +71,13 @@ public readonly record struct KeyCombo(uint Mods, uint Key)
         return rest.StartsWith("Key ", StringComparison.Ordinal) && uint.TryParse(rest[4..], out var n) && n < 0xFF ? new(mods, n) : default;
     }
 
-    public static KeyCombo For(AppSettings s, Command c) => Parse(s.Keys.TryGetValue(c.ToString(), out var t) ? t : Defaults[c]);
+    /// <summary>The key the user picked, or the normal one. A normal key never gets in the way of one that was picked for something else.</summary>
+    public static KeyCombo For(AppSettings s, Command c)
+    {
+        if (s.Keys.TryGetValue(c.ToString(), out var t)) return Parse(t);
+        var k = Parse(Defaults[c]);
+        return Defaults.Keys.Any(o => o != c && s.Keys.TryGetValue(o.ToString(), out var u) && Parse(u) == k) ? default : k;
+    }
 
     [DllImport("user32.dll")] static extern short GetAsyncKeyState(int key);
     static bool Down(int k) => (GetAsyncKeyState(k) & 0x8000) != 0;

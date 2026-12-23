@@ -26,6 +26,8 @@ public sealed class AppSettings
 
     public VideoChoice Main { get; set; } = new();
     public bool OtherMonitors { get; set; }
+    /// <summary>The normal save and record keys are for all monitors. Off: only for the main one.</summary>
+    public bool OneKey { get; set; } = true;
     public VideoChoice Others { get; set; } = new() { Fps = 30, Quality = Quality.Medium };
     public bool Cursor { get; set; } = true;
 

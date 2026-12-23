@@ -24,16 +24,25 @@ public static class Library
         var folder = Path.Combine(s.Root(kind), FolderName(app));
         Directory.CreateDirectory(folder);
         var name = $"{kind} {when:yyyy-MM-dd HH-mm-ss}{(side is { } n ? $" monitor {n}" : "")}";
-        return Free(folder, name, kind == ClipKind.Screenshot ? ".png" : ".mp4");
+        lock (given)
+        {
+            var path = Free(folder, name, kind == ClipKind.Screenshot ? ".png" : ".mp4", given);
+            if (given.Count >= 20) given.Dequeue();
+            given.Enqueue(path);
+            return path;
+        }
     }
 
+    /// <summary>The last names that were handed out. Two keys at once can want the same one before either file is there.</summary>
+    static readonly Queue<string> given = [];
+
     /// <summary>That name, or with (2), (3) after it if it's taken.</summary>
-    public static string Free(string folder, string name, string ext)
+    public static string Free(string folder, string name, string ext, IReadOnlyCollection<string>? taken = null)
     {
         for (int i = 1; ; i++)
         {
             var p = Path.Combine(folder, name + (i > 1 ? $" ({i})" : "") + ext);
-            if (!File.Exists(p) && !File.Exists(p + Media.RecordingFile.Unfinished) && !File.Exists(p + ".part")) return p;
+            if (!File.Exists(p) && !File.Exists(p + Media.RecordingFile.Unfinished) && !File.Exists(p + ".part") && taken?.Contains(p) != true) return p;
         }
     }
 

@@ -68,7 +68,7 @@ public sealed class MainWindow : Form
 #endif
         _ = w.Handle;
         RegisteredWaitHandle On(WaitHandle told, Action act) => ThreadPool.RegisterWaitForSingleObject(told, (_, _) => { try { w.BeginInvoke(act); } catch (InvalidOperationException) { } }, null, -1, false);
-        RegisteredWaitHandle showing = On(show, w.ComeUp), closing = On(close, () => { w.quitting = true; w.Close(); });
+        RegisteredWaitHandle showing = On(show, w.ComeUp), closing = On(close, w.End);
         w.Shown += async (_, _) =>
         {
             w.ComeUp();
@@ -97,7 +97,7 @@ public sealed class MainWindow : Form
         foreach (var p in pages.Values) { p.Visible = false; Controls.Add(p); }
         Controls.Add(side);
         shown = pages[Page.Home];
-        rest.Tick += (_, _) => { if (shown is not EditorPage { Busy: true } and not EditorPage { Edited: true }) Close(); };
+        rest.Tick += (_, _) => { if (shown is not EditorPage { Busy: true } and not EditorPage { Edited: true }) End(); };
         Link.Changed += Fresh;
         Link.SettingsChanged += SettingsChanged;
         Store.Changed += () => shown.Invalidate();
@@ -217,7 +217,14 @@ public sealed class MainWindow : Form
 
     protected override void OnActivated(EventArgs e) { base.OnActivated(e); Pace(); shown?.Invalidate(); }
     protected override void OnDeactivate(EventArgs e) { base.OnDeactivate(e); Pace(); }
-    protected override void OnResize(EventArgs e) { base.OnResize(e); if (Link != null) Pace(); }
+    protected override void OnResize(EventArgs e)
+    {
+        base.OnResize(e);
+        if (WindowState != FormWindowState.Minimized) big = WindowState == FormWindowState.Maximized;
+        if (Link != null) Pace();
+    }
+    /// <summary>Maximized, or it was before it was minimized.</summary>
+    bool big;
 
     bool Away => !Visible || WindowState == FormWindowState.Minimized;
     protected override void OnVisibleChanged(EventArgs e) { base.OnVisibleChanged(e); if (Link != null) Pace(); }
@@ -226,28 +233,25 @@ public sealed class MainWindow : Form
 
     /// <summary>Nobody has asked for the window in a while, so it doesn't have to be there and take memory. Encore itself goes on.</summary>
     readonly System.Windows.Forms.Timer rest = new() { Interval = 5 * 60_000 };
-    /// <summary>All of Encore is closing, not just the window.</summary>
-    bool quitting;
+    /// <summary>The window really goes, not just out of sight.</summary>
+    bool ending;
 
-    protected override void WndProc(ref Message m)
-    {
-        // Minimize puts it in the tray, not on the taskbar. Unless there's no tray icon to get it back with.
-        if (m.Msg == 0x112 && ((long)m.WParam & 0xFFF0) == 0xF020 && Link.Alive) { IntoTray(); return; }
-        base.WndProc(ref m);
-    }
-
+    /// <summary>What the X does: out of sight, but just as it was when it comes back.</summary>
     void IntoTray()
     {
         if (shown is EditorPage { Player: { Playing: true } p }) p.Pause();
         Hide();
         rest.Start();
-        if (Mention()) Link.Do("tray");
+        // The first time, it's worth saying that Encore goes on
+        if (memory.KnowsTray) return;
+        memory.KnowsTray = true;
+        Link.Do("tray");
     }
 
-    /// <summary>The first time the window goes away, it's worth saying that Encore doesn't.</summary>
-    bool Mention() => !quitting && Link.Alive && !memory.KnowsTray && (memory.KnowsTray = true);
+    /// <summary>Closes for real. Still asks first if a clip has changes that aren't saved.</summary>
+    public void End() { ending = true; Close(); }
 
-    public void Quit() { quitting = true; Link.Do("quit"); Close(); }
+    public void Quit() { ending = true; Link.Do("quit"); Close(); }
 
 #if SELFTEST
     public void RestAfter(int ms) => rest.Interval = ms;
@@ -258,8 +262,8 @@ public sealed class MainWindow : Form
     {
         rest.Stop();
         Store.Scan();
-        if (WindowState == FormWindowState.Minimized) WindowState = memory.Maximized ? FormWindowState.Maximized : FormWindowState.Normal;
         Show();
+        if (WindowState == FormWindowState.Minimized) Interop.Win32.ShowWindow(Handle, Quietly ? 4 : 9);   // as big as it was
         if (Quietly) return;
         Activate();
         Interop.Win32.SetForegroundWindow(Handle);
@@ -267,18 +271,23 @@ public sealed class MainWindow : Form
 
     protected override void OnFormClosing(FormClosingEventArgs e)
     {
-        if (e.CloseReason == CloseReason.UserClosing && shown is EditorPage { Leaving: false } clip && (clip.Busy || clip.Edited))
+        if (e.CloseReason == CloseReason.UserClosing)
         {
-            e.Cancel = true;
-            if (Away) ComeUp();
-            clip.LeaveFor(() => { clip.Leaving = true; Close(); });
-            return;
+            // It goes for real without a tray icon to get it back with, or if an update waits for that
+            if (!ending && Link.Alive && Link.Status.Update is not { Ready: true }) { e.Cancel = true; IntoTray(); return; }
+            if (shown is EditorPage { Leaving: false } clip && (clip.Busy || clip.Edited))
+            {
+                e.Cancel = true;
+                ending = false;   // unless the answer is yes
+                if (Away) ComeUp();
+                clip.LeaveFor(() => { clip.Leaving = true; End(); });
+                return;
+            }
         }
         base.OnFormClosing(e);
         rest.Stop();
-        if (e.CloseReason == CloseReason.UserClosing && Mention()) Link.Tell("tray");
         var b = WindowState == FormWindowState.Normal ? Bounds : RestoreBounds;
-        (memory.X, memory.Y, memory.Width, memory.Height, memory.Maximized) = (b.X, b.Y, b.Width, b.Height, WindowState == FormWindowState.Maximized);
+        (memory.X, memory.Y, memory.Width, memory.Height, memory.Maximized) = (b.X, b.Y, b.Width, b.Height, big);
         try { Directory.CreateDirectory(Paths.Data); File.WriteAllText(MemoryFile, JsonSerializer.Serialize(memory)); }
         catch (Exception x) when (x is IOException or UnauthorizedAccessException) { Log.Error("Remembering the window", x); }
         Hide();
@@ -301,7 +310,7 @@ sealed class Sidebar(MainWindow window) : Canvas
     public void Fresh()
     {
         var s = window.Link.Status;
-        var now = $"{window.Link.Alive} {s.Problem} {s.ReplayOn} {s.Recording} {s.Paused} {(int)Math.Round(s.RecordedSeconds)}";
+        var now = $"{window.Link.Alive} {s.Problem} {s.ReplayOn} {string.Join(' ', s.Recordings.Select(r => (r.Main, r.Paused, (int)Math.Round(r.Seconds))))}";
         if (now == had) return;
         had = now;
         Invalidate();
@@ -337,7 +346,8 @@ sealed class Sidebar(MainWindow window) : Canvas
         else
         {
             lines.Add(s.Problem != null ? (Theme.Warning, "Instant Replay", "Has a problem") : s.ReplayOn ? (Theme.Good, "Instant Replay", "On") : (Theme.Text3, "Instant Replay", "Off"));
-            if (s.Recording) lines.Add(s.Paused ? (Theme.Warning, "Recorder", $"Paused at {ClipCanvas.Length(s.RecordedSeconds)}") : (Theme.Red, "Recorder", ClipCanvas.Length(s.RecordedSeconds)));
+            foreach (var r in s.Recordings)
+                lines.Add((r.Paused ? Theme.Warning : Theme.Red, r.Main ? "Recorder" : s.Screens > 2 ? "Other monitors" : "Second monitor", (r.Paused ? "Paused at " : "") + ClipCanvas.Length(r.Seconds)));
         }
         int each = S(42), height = each * lines.Count + S(14);
         var card = new Rectangle(pad, Height - pad - height, w, height);

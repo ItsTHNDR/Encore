@@ -8,7 +8,9 @@ sealed class KeysPage(MainWindow window) : Canvas
     static readonly (Command Do, string Name, string About, string Glyph)[] Rows =
     [
         (Command.SaveReplay, "Save replay", "Saves what just happened, as far back as Instant Replay reaches", Glyphs.Replay),
+        (Command.SaveOther, "Save replay of the second monitor", "Only that one, without the main monitor", Glyphs.Monitor),
         (Command.Record, "Start or stop recording", "The Recorder, from now until you press it again", Glyphs.Video),
+        (Command.RecordOther, "Record the second monitor", "Starts and stops only that one, also while the main one records", Glyphs.Monitor),
         (Command.Pause, "Pause or resume recording", "Only the Recorder. Instant Replay keeps going", Glyphs.Pause),
         (Command.Screenshot, "Screenshot", "The monitor your mouse is on", Glyphs.Camera),
         (Command.MuteMic, "Mute or unmute mic", "In replays and recordings. Discord still hears you", Glyphs.Mic),
