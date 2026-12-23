@@ -72,6 +72,7 @@ public sealed class MainWindow : Form
         w.Shown += async (_, _) =>
         {
             w.ComeUp();
+            ClipCanvas.SweepCopies();
             await w.Link.Start();
             if (w.Link.Settings.Updates && w.Link.Status.Update is { Looking: false } u && !(DateTime.UtcNow - u.Checked < TimeSpan.FromHours(1))) w.Link.Do("look");
         };
@@ -97,7 +98,7 @@ public sealed class MainWindow : Form
         foreach (var p in pages.Values) { p.Visible = false; Controls.Add(p); }
         Controls.Add(side);
         shown = pages[Page.Home];
-        rest.Tick += (_, _) => { if (shown is not EditorPage { Busy: true } and not EditorPage { Edited: true }) End(); };
+        rest.Tick += (_, _) => { if (shown is not EditorPage { Busy: true } and not EditorPage { Edited: true } && !pages.Values.Any(p => p is ClipCanvas { Busy: true })) End(); };
         Link.Changed += Fresh;
         Link.SettingsChanged += SettingsChanged;
         Store.Changed += () => shown.Invalidate();

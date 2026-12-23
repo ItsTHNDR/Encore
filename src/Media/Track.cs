@@ -73,6 +73,11 @@ public sealed class Track
     public long Duration => Table.Duration;
     public double Seconds => (Length > 0 ? Length : Duration - Skip) / (double)Timescale;
 
+    /// <summary>Is there anything to hear on it, anywhere from start to end? Null: nobody has looked.</summary>
+    public bool? Heard;
+    /// <summary>Discord wasn't open, or the mic was muted all along. A track of that is only in the way.</summary>
+    public bool Unused => Heard == false && (Name == Audio.AudioEngine.Names[Audio.AudioEngine.Discord] || Name == Audio.AudioEngine.Names[Audio.AudioEngine.Mic]);
+
     public void Add(in Sample s)
     {
         Samples.Add(s);

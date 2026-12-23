@@ -2,7 +2,10 @@ using System.Diagnostics;
 using System.Drawing.Drawing2D;
 using System.Runtime.InteropServices;
 using Encore.Core;
+using Encore.Edit;
 using Encore.Engine;
+using Encore.Interop;
+using Encore.Media;
 
 namespace Encore.UI;
 
@@ -167,7 +170,7 @@ public abstract class ClipCanvas(MainWindow window, ClipStore store) : Canvas
         ("Open in the default app", false, () => Start(c.Path)),
         ("Show in folder", false, () => Reveal(c.Path)),
         ("-", false, () => { }),
-        ("Copy", false, () => CopyFile(c)),
+        ("Copy", false, () => Copy(c)),
         ("Rename", false, () => Rename(c)),
         ("Delete", false, () => Delete(c)),
     ], at);
@@ -187,18 +190,115 @@ public abstract class ClipCanvas(MainWindow window, ClipStore store) : Canvas
         catch (System.ComponentModel.Win32Exception e) { Log.Error("Opening the folder", e); }
     }
 
-    /// <summary>Puts the file on the clipboard, ready to paste into Discord. Screenshots also go as a picture.</summary>
-    protected void CopyFile(Clip c)
+    /// <summary>Puts a clip on the clipboard, ready to paste into Discord. Screenshots also go as a picture.</summary>
+    protected void Copy(Clip c)
     {
+        var info = c.Info;
+        try { if (!c.Picture) info ??= Mp4Reader.Info(c.Path); } catch (Exception e) when (e is IOException or InvalidDataException or UnauthorizedAccessException) { }
+        if (info?.Keys is { } corner) CopyWith(c, new Edit.Edit { Keys = KeyOverlay.Spot(corner, info.Width, info.Height) });
+        else CopyFile(c.Path, c.Picture);
+    }
+
+#if SELFTEST
+    /// <summary>Gets what would be copied, so tests leave alone what's on the user's clipboard.</summary>
+    public static Action<object>? Copied;
+#endif
+
+    protected void CopyFile(string path, bool picture)
+    {
+#if SELFTEST
+        if (Copied != null) { Copied(path); return; }
+#endif
         try
         {
             var d = new DataObject();
-            d.SetFileDropList([c.Path]);
-            if (c.Picture) { using var full = Image.FromFile(c.Path); d.SetImage(new Bitmap(full)); }
+            d.SetFileDropList([path]);
+            if (picture) { using var full = Image.FromFile(path); d.SetImage(new Bitmap(full)); }
             Clipboard.SetDataObject(d, true);
             Window.Toast("Copied. Paste it wherever you want.");
         }
         catch (Exception e) when (e is ExternalException or IOException or OutOfMemoryException) { Log.Error("Copying", e); Window.Toast("Couldn't copy that"); }
+    }
+
+    // ---- making a new file out of a clip ----
+
+    CancellationTokenSource? making;
+    string makingWhat = "";
+    double made;
+
+    /// <summary>A file is being made. The page is covered until it's done.</summary>
+    public bool Busy => making != null;
+
+    /// <summary>
+    /// Makes a file out of a clip with everything that was changed about it, and shows how far it is. False if that was
+    /// cancelled or didn't work, which it says by itself.
+    /// </summary>
+    protected async Task<bool> Make(string what, string source, Edit.Edit edit, string target)
+    {
+        if (making != null) return false;
+        var stop = making = new CancellationTokenSource();
+        makingWhat = what; made = 0;
+        Focus();
+        Invalidate();
+        Exception? wrong = null;
+        var done = new TaskCompletionSource();
+        new Thread(() =>
+        {
+            Com.RoInitialize(1);
+            try { Exporter.Run(source, edit, target, p => { made = p; try { BeginInvoke(Invalidate); } catch (InvalidOperationException) { } }, stop.Token); }
+            catch (Exception e) { wrong = e; }
+            done.SetResult();
+        }) { IsBackground = true, Name = what }.Start();
+        await done.Task;
+        making = null;
+        bool cancelled = stop.IsCancellationRequested;
+        stop.Dispose();
+        Invalidate();
+        if (wrong == null) return true;
+        try { File.Delete(target); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+        if (cancelled) { Window.Toast("Cancelled"); return false; }
+        Log.Error(what, wrong);
+        Ask("That didn't work", wrong is InvalidOperationException ? wrong.Message : wrong is IOException ? "The file couldn't be written. Is the drive full?" : "Something went wrong with that clip. The original is untouched.", ("OK", Look.Primary, null));
+        return false;
+    }
+
+    protected override void DrawCover(Graphics g)
+    {
+        if (making == null) return;
+        Cover(g);
+        var b = Box(g, S(380), S(150));
+        int x = b.X + S(24), w = b.Width - S(48);
+        Write(g, makingWhat + "...", Theme.Heading, Theme.TextMain, new Rectangle(x, b.Y + S(20), w, S(28)));
+        Write(g, $"{made * 100:0}%", Theme.Strong, Theme.Text2, new Rectangle(x, b.Y + S(20), w, S(28)), Theme.Right);
+        Theme.Fill(g, Theme.Track, new RectangleF(x, b.Y + S(62), w, S(6)), S(3));
+        Theme.Fill(g, Theme.Accent, new RectangleF(x, b.Y + S(62), Math.Max(S(6), (float)(w * made)), S(6)), S(3));
+        Button(g, "cancel", new Rectangle(b.Right - S(24) - S(90), b.Bottom - S(20) - S(36), S(90), S(36)), "Cancel", () => making?.Cancel());
+    }
+
+    static readonly string Copies = Path.Combine(Path.GetTempPath(), Paths.Scratch ? "EncoreTest" : "Encore", "Copies");
+
+    /// <summary>Copies a clip the way it looks after this edit. The clipboard only takes files, so it's made into one first.</summary>
+    protected async void CopyWith(Clip c, Edit.Edit edit)
+    {
+        SweepCopies();
+        var target = Path.Combine(Copies, $"{DateTime.Now:yyyyMMdd-HHmmss-fff}", c.Name + ".mp4");
+        try { Directory.CreateDirectory(Path.GetDirectoryName(target)!); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { Log.Error("Copying", e); Window.Toast("Couldn't copy that"); return; }
+        if (await Make("Copying", c.Path, edit, target)) CopyFile(target, false);
+    }
+
+    /// <summary>
+    /// Files that were only made to be pasted somewhere. Nobody says when that's done, so they stay for a while, and as
+    /// long as they're the thing that would be pasted.
+    /// </summary>
+    public static void SweepCopies()
+    {
+        if (!Directory.Exists(Copies)) return;
+        var held = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        try { foreach (var f in Clipboard.GetFileDropList()) if (Path.GetDirectoryName(f) is { } d) held.Add(d); } catch (ExternalException) { return; }   // somebody else has it open, next time then
+        foreach (var d in Directory.GetDirectories(Copies))
+            if (!held.Contains(d) && DateTime.UtcNow - Directory.GetLastWriteTimeUtc(d) > TimeSpan.FromHours(1))
+                try { Directory.Delete(d, true); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
     }
 
     protected void Rename(Clip c, Action<string>? after = null) => AskText("Rename", c.Name, "Rename", n =>
@@ -230,7 +330,7 @@ public abstract class ClipCanvas(MainWindow window, ClipStore store) : Canvas
         long size = 0;
         try { size = new FileInfo(path).Length; } catch (IOException) { }
         Ask("Saved", note ?? $"{Path.GetFileName(path)}, {Bytes(size)}",
-            ("Show in folder", Look.Normal, () => Reveal(path)), ("Copy", Look.Normal, () => CopyFile(new Clip { Path = path, App = "", Kind = path.EndsWith(".png", StringComparison.OrdinalIgnoreCase) ? ClipKind.Screenshot : ClipKind.Recording })), ("Done", Look.Primary, null));
+            ("Show in folder", Look.Normal, () => Reveal(path)), ("Copy", Look.Normal, () => CopyFile(path, path.EndsWith(".png", StringComparison.OrdinalIgnoreCase))), ("Done", Look.Primary, null));
     }
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]

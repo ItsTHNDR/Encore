@@ -37,6 +37,7 @@ public sealed unsafe class VideoDecoder : IDisposable
     bool draining, drained;
     byte[] buffer = new byte[1 << 20];
 
+    public Track Track => track;
     public int Width => track.Width;
     public int Height => track.Height;
     public int Count => track.Samples.Count;

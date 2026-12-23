@@ -4,14 +4,20 @@ using Encore.Capture;
 using Encore.Core;
 using Encore.Edit;
 using Encore.Interop;
+using Encore.Media;
 
 namespace Encore.UI;
 
-/// <summary>One clip: watch it, trim it, turn tracks up or down, crop it, make it small enough for Discord. Screenshots can be cropped here too.</summary>
+/// <summary>
+/// One clip: watch it, trim it, turn tracks up or down, zoom in, crop it, move the keyboard and mouse around, make it
+/// small enough for Discord. Screenshots can be zoomed and cropped here too.
+/// </summary>
 sealed class EditorPage : ClipCanvas
 {
     const double Shortest = 0.2;
     const int Smallest = 160;   // the graphics card can't encode less
+    const float MostZoom = 8;
+    const string Everything = "*";   // the volume on top of the others. No track is called that.
 
     readonly Clip clip;
     ClipPlayer? player;
@@ -24,21 +30,29 @@ sealed class EditorPage : ClipCanvas
     double from, to;
     readonly Dictionary<string, double> volume = [];
     readonly HashSet<string> muted = [];
+    RectangleF zoom;   // the part that's scaled up to fill the whole picture, in the clip's own pixels
     string shape = "Off";
-    RectangleF crop;   // in the clip's own pixels
+    RectangleF crop;   // in pixels of what's seen, so after the zoom
     long maxBytes;
+    KeyTrack? keys;    // what was pressed, if the clip knows
+    bool keysOff;
+    PointF? keysAt;    // where they were dragged to, see KeyOverlay.Spot
 
     double seeFrom, seeTo;   // the part of the clip the timeline shows
     long[] sizes = [];       // bytes of video before each frame
-    CancellationTokenSource? saving;
-    double progress;
 
     public ClipPlayer? Player => player;
-    public bool Busy => saving != null;
     /// <summary>It's decided: no more questions about unsaved changes.</summary>
     public bool Leaving { get; set; }
-    public bool Edited => player != null && (from > 0.001 || to < player.Length - 0.001 || player.Sounds.Any(t => VolumeOf(t.Name) != 1) || maxBytes > 0) || Cropped;
+    /// <summary>Something was changed here that would be lost.</summary>
+    public bool Edited => Changed || keys != null && (keysOff || keysAt != null);
+    /// <summary>Something about the clip's own picture or sound is different.</summary>
+    bool Changed => player != null && (from > 0.001 || to < player.Length - 0.001 || player.Sounds.Any(t => VolumeOf(t.Name) * VolumeOf(Everything) != 1) || maxBytes > 0) || Cropped || Zoomed;
     bool Cropped => shape != "Off" && (crop.Width < SourceWidth - 1 || crop.Height < SourceHeight - 1);
+    float ZoomedBy => zoom.Width > 0 ? SourceWidth / zoom.Width : 1;
+    bool Zoomed => zoom.Width > 0 && zoom.Width < SourceWidth - 0.5f;
+    /// <summary>The keyboard and mouse are on the picture.</summary>
+    bool WithKeys => keys != null && !keysOff && player != null;
     int SourceWidth => player?.Width ?? picture?.Width ?? 0;
     int SourceHeight => player?.Height ?? picture?.Height ?? 0;
     double VolumeOf(string track) => muted.Contains(track) ? 0 : volume.GetValueOrDefault(track, 1);
@@ -50,6 +64,7 @@ sealed class EditorPage : ClipCanvas
             try { using var s = new FileStream(c.Path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete); using var i = Image.FromStream(s); picture = new Bitmap(i); }
             catch (Exception e) when (e is IOException or ArgumentException or OutOfMemoryException or UnauthorizedAccessException) { trouble = "This picture can't be opened"; Log.Error("Opening a picture", e); }
         else Load();
+        zoom = new(0, 0, SourceWidth, SourceHeight);
     }
 
     async void Load()
@@ -71,6 +86,8 @@ sealed class EditorPage : ClipCanvas
         if (gone) { p.Dispose(); return; }
         player = p; sizes = before!;
         to = seeTo = p.Length;
+        zoom = new(0, 0, p.Width, p.Height);
+        keys = p.File.Keys;
         p.Loudness = (float)Window.Loudness;
         p.Changed += NewFrame;
         int h = S(56), w = Math.Max(S(16), h * p.Width / p.Height);
@@ -88,7 +105,7 @@ sealed class EditorPage : ClipCanvas
     {
         if (refreshing || gone) return;
         refreshing = true;
-        try { BeginInvoke(() => { refreshing = false; if (!gone) if (left != default && saving == null) Invalidate(left); else Invalidate(); }); }
+        try { BeginInvoke(() => { refreshing = false; if (!gone) if (left != default && !Busy) Invalidate(left); else Invalidate(); }); }
         catch (InvalidOperationException) { refreshing = false; }
     }
 
@@ -115,16 +132,6 @@ sealed class EditorPage : ClipCanvas
             }
         }
         if (ready && Dirty(panel)) Panel(g, panel);
-
-        if (saving == null) return;
-        Cover(g);
-        var b = Box(g, S(380), S(150));
-        int x = b.X + S(24), w = b.Width - S(48);
-        Write(g, "Saving...", Theme.Heading, Theme.TextMain, new Rectangle(x, b.Y + S(20), w, S(28)));
-        Write(g, $"{progress * 100:0}%", Theme.Strong, Theme.Text2, new Rectangle(x, b.Y + S(20), w, S(28)), Theme.Right);
-        Theme.Fill(g, Theme.Track, new RectangleF(x, b.Y + S(62), w, S(6)), S(3));
-        Theme.Fill(g, Theme.Accent, new RectangleF(x, b.Y + S(62), Math.Max(S(6), (float)(w * progress)), S(6)), S(3));
-        Button(g, "cancel", new Rectangle(b.Right - S(24) - S(90), b.Bottom - S(20) - S(36), S(90), S(36)), "Cancel", () => saving?.Cancel());
     }
 
     void Bar(Graphics g, int pad, int top)
@@ -137,13 +144,14 @@ sealed class EditorPage : ClipCanvas
         void Tool(string id, string glyph, string tip, Action click) { bx -= S(38); Button(g, id, new Rectangle(bx, S(17), S(36), S(36)), "", click, Look.Quiet, glyph, tip: tip); }
         Tool("delete", Glyphs.Delete, "Delete", () => Delete(clip, () => { Close(); Window.Back(); }));
         Tool("rename", Glyphs.Rename, "Rename", () => Rename(clip, p => Window.Reopen(p)));
-        Tool("copy", Glyphs.Copy, "Copy the file, to paste it into Discord", () => CopyFile(clip));
+        Tool("copy", Glyphs.Copy, "Copy it like this, to paste it into Discord (Ctrl+C)", CopyThis);
         Tool("folder", Glyphs.Folder, "Open where it's saved", () => Reveal(clip.Path));
     }
 
     // ---- the picture ----
 
-    RectangleF video;
+    RectangleF video;   // where the picture is on the page
+    RectangleF kept;    // and the part of it that the crop leaves
 
     void Stage(Graphics g, Rectangle r, bool ready)
     {
@@ -158,21 +166,29 @@ sealed class EditorPage : ClipCanvas
         }
         var fit = Scaler.Fit(SourceWidth, SourceHeight, r.Width, r.Height);
         var at = new Rectangle(r.X + fit.Left, r.Y + fit.Top, Math.Max(2, fit.Width), Math.Max(2, fit.Height));
-        video = at;
+        video = kept = at;
+        Hit("stage", r, wheel: ZoomPicture, cursor: Cursors.Default);
+        double moment = 0;
         if (player != null)
         {
             // Big windows get a slightly softer preview instead of a stuttering one
             double most = Math.Min(1, 1600.0 / at.Width);
             player.Resize(most == 1 ? at.Size : new Size((int)(at.Width * most), (int)(at.Height * most)));
+            player.Zoom(Zoomed ? Edit.Edit.Whole(zoom, SourceWidth, SourceHeight) : null);
             g.InterpolationMode = InterpolationMode.Bilinear;
-            player.Paint(g, at);
+            moment = player.Paint(g, at) ?? 0;
         }
-        else { g.InterpolationMode = InterpolationMode.HighQualityBicubic; g.DrawImage(picture!, at); }
+        else
+        {
+            if (view == null || view.Size != at.Size || viewOf != zoom) { view?.Dispose(); view = Scaled(zoom, at.Size); viewOf = zoom; }
+            g.DrawImage(view, at);
+        }
 
-        if (shape != "Off") { CropBox(g, at); return; }
-        if (player == null) return;
-        Hit("video", at, player.Toggle);
-        float a = Ease("big", !player.Playing && Hot("video"));
+        Hit("video", at, player == null || shape != "Off" ? null : () => { if (!pulled) player.Toggle(); }, drag: Pull, dropped: () => { pulled = pull is { Far: true }; pull = null; }, cursor: Zoomed ? Cursors.SizeAll : player == null || shape != "Off" ? Cursors.Default : Cursors.Hand);
+        if (shape != "Off") CropBox(g, at);
+        if (WithKeys) Keyboard(g, moment);
+        if (shape != "Off" || player == null) return;
+        float a = Ease("big", !player.Playing && Hot("video") && pull is not { Far: true });
         if (a > 0)
         {
             int n = S(64);
@@ -180,6 +196,97 @@ sealed class EditorPage : ClipCanvas
             using (var b = new SolidBrush(Color.FromArgb((int)(170 * a), 0, 0, 0))) g.FillEllipse(b, o);
             if (a > 0.5f) Glyph(g, Glyphs.Play, Color.White, Rectangle.Round(o), Theme.IconsBig);
         }
+    }
+
+    Bitmap? view;   // the screenshot as it was last drawn
+    RectangleF viewOf;
+
+    /// <summary>A part of the screenshot, this big.</summary>
+    Bitmap Scaled(RectangleF part, Size size)
+    {
+        var b = new Bitmap(size.Width, size.Height, PixelFormat.Format24bppRgb);
+        using var g = Graphics.FromImage(b);
+        using var edge = new ImageAttributes();
+        edge.SetWrapMode(WrapMode.TileFlipXY);   // or the borders come out darker
+        g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+        g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+        g.DrawImage(picture!, [new PointF(0, 0), new PointF(size.Width, 0), new PointF(0, size.Height)], part, GraphicsUnit.Pixel, edge);
+        return b;
+    }
+
+    // ---- zoom ----
+
+    /// <summary>Makes the picture bigger or smaller. The point around, on the page, stays where it is.</summary>
+    void ZoomTo(float scale, PointF around)
+    {
+        scale = scale < 1.02f ? 1 : Math.Min(scale, MostZoom);
+        float w = SourceWidth / scale, h = SourceHeight / scale, u = Math.Clamp((around.X - video.X) / video.Width, 0, 1), v = Math.Clamp((around.Y - video.Y) / video.Height, 0, 1);
+        zoom = new(Math.Clamp(zoom.X + (zoom.Width - w) * u, 0, SourceWidth - w), Math.Clamp(zoom.Y + (zoom.Height - h) * v, 0, SourceHeight - h), w, h);
+        Invalidate();
+    }
+
+    void ZoomPicture(int delta) { if (zoom.Width > 0) ZoomTo(ZoomedBy * MathF.Pow(1.2f, delta / 120f), Pointer); }
+
+    (Point From, RectangleF Zoom, bool Far)? pull;
+    bool pulled;
+
+    /// <summary>Moves a picture that's zoomed in around.</summary>
+    void Pull(Point p)
+    {
+        if (!Zoomed) return;
+        pull ??= (p, zoom, false);
+        var (start, was, far) = pull.Value;
+        if (!far && Math.Abs(p.X - start.X) + Math.Abs(p.Y - start.Y) < S(4)) return;   // that's still a click
+        pull = (start, was, true);
+        float k = was.Width / video.Width;
+        zoom = was with { X = Math.Clamp(was.X - (p.X - start.X) * k, 0, SourceWidth - was.Width), Y = Math.Clamp(was.Y - (p.Y - start.Y) * k, 0, SourceHeight - was.Height) };
+        Invalidate();
+    }
+
+    // ---- the keyboard and mouse ----
+
+    readonly KeyOverlay art = new();
+    (Point From, PointF At, bool Far)? carry;
+
+    /// <summary>Where they are, unless they were put somewhere else.</summary>
+    PointF KeysSpot { get { var s = Final; return keysAt ?? KeyOverlay.Spot(keys!.Corner, s.Width, s.Height); } }
+    /// <summary>The size the picture has in the end.</summary>
+    Size Final { get { if (shape == "Off") return new(SourceWidth, SourceHeight); var c = CropPixels(); return new(c.Width, c.Height); } }
+
+    void Keyboard(Graphics g, double moment)
+    {
+        var p = KeyOverlay.Place(KeysSpot, kept.Width, kept.Height);
+        var r = new Rectangle((int)MathF.Round(kept.X + p.X), (int)MathF.Round(kept.Y + p.Y), Math.Max(8, (int)MathF.Round(p.Width)), Math.Max(8, (int)MathF.Round(p.Height)));
+        g.InterpolationMode = InterpolationMode.NearestNeighbor;
+        g.DrawImage(art.Picture(r.Size, keys!.During(moment, moment + 1.0 / player!.Fps)), r);
+
+        Hit("keys", r, drag: Carry, dropped: () => carry = null, cursor: Cursors.SizeAll, tip: "Drag it where you want it");
+        float a = Ease("keys~", Hot("keys") || Held("keys") || Hot("keys-off"));
+        if (a <= 0) return;
+        var frame = Rectangle.Inflate(r, S(4), S(4));
+        using (var line = new Pen(Color.FromArgb((int)(210 * a), 255, 255, 255), S(1.5f)) { DashStyle = DashStyle.Dash }) g.DrawRectangle(line, frame);
+        var x = new Rectangle(frame.Right - S(13), frame.Y - S(11), S(24), S(24));
+        using (var b = new SolidBrush(Color.FromArgb((int)(255 * a), Hot("keys-off") ? Theme.Red : Color.FromArgb(30, 30, 36)))) g.FillEllipse(b, x);
+        if (a > 0.5f) Glyph(g, Glyphs.Close, Color.White, x, Theme.IconsSmall);
+        Hit("keys-off", x, () => { keysOff = true; Invalidate(); }, "Take it off");
+    }
+
+    void Carry(Point p)
+    {
+        carry ??= (p, KeysSpot, false);
+        var (start, was, far) = carry.Value;
+        if (!far && Math.Abs(p.X - start.X) + Math.Abs(p.Y - start.Y) < S(3)) return;
+        carry = (start, was, true);
+        var r = KeyOverlay.Place(was, kept.Width, kept.Height);
+        float edge = KeyOverlay.Margin(kept.Width, kept.Height);
+        // It holds on a little in the corners and in the middle
+        float Settle(float at, float room)
+        {
+            foreach (var s in new[] { edge, room / 2, room - edge }) if (Math.Abs(at - s) < S(7)) return s / room;
+            return Math.Clamp(at / room, 0, 1);
+        }
+        keysAt = new(Settle(r.X + p.X - start.X, kept.Width - r.Width), Settle(r.Y + p.Y - start.Y, kept.Height - r.Height));
+        Invalidate();
     }
 
     static readonly (string Name, float Ratio)[] Shapes = [("Off", 0), ("Free", 0), ("16:9", 16 / 9f), ("9:16", 9 / 16f), ("1:1", 1), ("4:3", 4 / 3f)];
@@ -197,7 +304,7 @@ sealed class EditorPage : ClipCanvas
     void CropBox(Graphics g, Rectangle at)
     {
         float k = at.Width / (float)SourceWidth;
-        var c = new RectangleF(at.X + crop.X * k, at.Y + crop.Y * k, crop.Width * k, crop.Height * k);
+        var c = kept = new RectangleF(at.X + crop.X * k, at.Y + crop.Y * k, crop.Width * k, crop.Height * k);
         using (var dim = new SolidBrush(Color.FromArgb(165, 0, 0, 0)))
         {
             g.FillRectangle(dim, at.X, at.Y, at.Width, c.Y - at.Y);
@@ -281,16 +388,68 @@ sealed class EditorPage : ClipCanvas
 
     // ---- playing ----
 
+    /// <summary>What was typed, as a moment of the clip: 1:23.45, 83.45, or f120 for a frame. Null if it's none of that.</summary>
+    double? Moment(string text, bool frame)
+    {
+        text = text.Trim().ToLowerInvariant().Replace(',', '.');
+        foreach (var f in new[] { "frame", "f", "#" }) if (text.StartsWith(f, StringComparison.Ordinal)) { text = text[f.Length..].Trim(); frame = true; break; }
+        var inv = System.Globalization.CultureInfo.InvariantCulture;
+        if (frame && !text.Contains(':') && !text.Contains('.')) return long.TryParse(text, System.Globalization.NumberStyles.None, inv, out var n) ? (double)n / player!.Fps : null;
+        var parts = text.TrimEnd('s').Split(':');
+        double t = 0;
+        foreach (var part in parts)
+        {
+            if (!double.TryParse(part, System.Globalization.NumberStyles.AllowDecimalPoint, inv, out var v)) return null;
+            t = t * 60 + v;
+        }
+        return parts.Length <= 3 ? t : null;
+    }
+
+    void GoTo(string text, bool frame)
+    {
+        if (player is not { } p) return;
+        if (Moment(text, frame) is not { } t) { Say("Type a time like 1:23.5, or f120 for frame 120"); return; }
+        t = Math.Clamp(Snap(t), 0, Math.Max(0, p.Length - 1.0 / p.Fps));
+        p.Seek(t);
+        if (t < seeFrom || t > seeTo) See(t - span / 2, span);
+        Invalidate();
+    }
+
     static string Stamp(double s) { int t = (int)Math.Round(Math.Max(0, s) * 10); return t < 36000 ? $"{t / 600}:{t / 10 % 60:00}.{t % 10}" : $"{t / 36000}:{t / 600 % 60:00}:{t / 10 % 60:00}.{t % 10}"; }
+
+    /// <summary>Exact enough that typing it again ends up at the same frame.</summary>
+    static string Exact(double s, int fps)
+    {
+        int digits = fps > 100 ? 3 : 2, one = fps > 100 ? 1000 : 100;
+        long t = (long)Math.Round(Math.Max(0, s) * one), whole = t / one;
+        return (whole < 3600 ? $"{whole / 60}:{whole % 60:00}" : $"{whole / 3600}:{whole / 60 % 60:00}:{whole % 60:00}") + "." + (t % one).ToString().PadLeft(digits, '0');
+    }
 
     void Transport(Graphics g, Rectangle r)
     {
         var p = player!;
         int mid = r.X + r.Width / 2, y = r.Y + S(4), h = S(38);
-        var time = Stamp(p.Position);
-        int w = WidthOf(time, Theme.Strong);
-        Write(g, time, Theme.Strong, Theme.TextMain, new Rectangle(r.X, y, w + S(4), h));
-        Write(g, "/ " + Stamp(p.Length), Theme.Body, Theme.Text2, new Rectangle(r.X + w + S(8), y, S(110), h));
+        double now = p.Position;
+        int x0 = r.X;
+        // Both can be typed over to go somewhere exactly
+        void Typed(string id, string text, Color c, string tip, string value, bool frame, int room)
+        {
+            int tw = WidthOf(text, Theme.Strong);
+            var t = new Rectangle(x0 - S(8), y + S(5), tw + S(16), h - S(10));
+            float over = Ease(id + "~", Hot(id));
+            if (over > 0) Theme.Fill(g, Color.FromArgb((int)(255 * over), Theme.Field), t, S(6));
+            Write(g, text, Theme.Strong, Theme.Mix(c, Theme.TextMain, over), new Rectangle(x0, y, tw + S(4), h));
+            Hit(id, t, () => { p.Pause(); TypeOver(t with { Width = Math.Max(t.Width, room) }, value, s => GoTo(s, frame)); }, tip, Cursors.IBeam);
+            x0 += tw + S(8);
+        }
+        Typed("time", Stamp(now), Theme.TextMain, "Click to type a time", Exact(now, p.Fps), false, S(90));
+        var length = "/ " + Stamp(p.Length);
+        Write(g, length, Theme.Body, Theme.Text2, new Rectangle(x0, y, S(110), h));
+        x0 += WidthOf(length, Theme.Body) + S(24);
+        int n = (int)Math.Round(now * p.Fps), room = mid - S(116) - x0;
+        var most = Math.Round(p.Length * p.Fps).ToString();   // so it doesn't change its looks while playing
+        var word = WidthOf("Frame " + most, Theme.Strong) < room ? "Frame " : WidthOf("#" + most, Theme.Strong) < room ? "#" : null;
+        if (word != null) Typed("frame", word + n, Theme.Text2, "Click to type a frame number", n.ToString(), true, S(80));
 
         void Do(string id, int x, string glyph, string tip, Action click) => Button(g, id, new Rectangle(x, y + S(2), S(36), S(34)), "", click, Look.Quiet, glyph, tip: tip);
         Do("to-start", mid - S(106), Glyphs.Start, "To the start of your cut (Home)", () => p.Seek(from));
@@ -331,7 +490,7 @@ sealed class EditorPage : ClipCanvas
 
         int grip = S(12), film = S(56), wave = S(24);
         rail = new Rectangle(r.X + grip, r.Y + S(32), r.Width - grip * 2, film + wave);
-        if (p.Playing && saving == null && Held("strip") == false) Follow(p.Position);
+        if (p.Playing && !Busy && !Held("strip")) Follow(p.Position);
 
         // Pictures and sound, drawn once and kept until something about them changes
         var now = (seeFrom, seeTo, rail.Width, rail.Height);
@@ -433,7 +592,7 @@ sealed class EditorPage : ClipCanvas
 
     void Zoom(int delta)
     {
-        double at = TimeAt(PointToClient(MousePosition).X), k = Math.Pow(0.8, delta / 120.0), length = Math.Clamp(span * k, Math.Min(2, player!.Length), player.Length);
+        double at = TimeAt(Pointer.X), k = Math.Pow(0.8, delta / 120.0), length = Math.Clamp(span * k, Math.Min(2, player!.Length), player.Length);
         See(at - (at - seeFrom) * length / span, length);
     }
 
@@ -446,24 +605,43 @@ sealed class EditorPage : ClipCanvas
     void Panel(Graphics g, Rectangle r)
     {
         Card(g, r);
-        int x = r.X + S(18), w = r.Width - S(36), y = r.Y + S(14);
+        int x = r.X + S(18), w = r.Width - S(36), by = r.Bottom - S(18) - S(40);
+        // In a small window not all of it fits, so everything but the buttons scrolls
+        int y = BeginScroll(g, new Rectangle(r.X, r.Y + S(6), r.Width, Math.Max(1, by - S(8) - r.Y - S(6)))) + S(8);
         if (player is { } p)
         {
             Write(g, "Sound", Theme.Strong, Theme.TextMain, new Rectangle(x, y, w, S(24)));
             y += S(28);
-            if (p.Sounds.Count == 0) { Write(g, "This clip has none", Theme.Small, Theme.Text2, new Rectangle(x, y, w, S(24))); y += S(28); }
-            foreach (var t in p.Sounds)
+            void Loud(string name, string label, double most)
             {
-                var name = t.Name;
                 double v = VolumeOf(name);
-                Button(g, "mute:" + name, new Rectangle(x - S(6), y + S(3), S(34), S(34)), "", () => { if (!muted.Remove(name)) muted.Add(name); Volumes(); }, Look.Quiet, v == 0 ? Glyphs.Mute : Glyphs.Volume, tip: v == 0 ? "Unmute" : "Mute", tint: v == 0 ? Theme.Red : null);
-                Write(g, name == "All" || name == "" ? "Everything" : name, Theme.Small, v == 0 ? Theme.Text3 : Theme.TextMain, new Rectangle(x + S(34), y, w - S(90), S(20)));
+                Button(g, "mute:" + label, new Rectangle(x - S(6), y + S(3), S(34), S(34)), "", () => { if (!muted.Remove(name)) muted.Add(name); Volumes(); }, Look.Quiet, v == 0 ? Glyphs.Mute : Glyphs.Volume, tip: v == 0 ? "Unmute" : "Mute", tint: v == 0 ? Theme.Red : null);
+                Write(g, label, Theme.Small, v == 0 ? Theme.Text3 : Theme.TextMain, new Rectangle(x + S(34), y, w - S(90), S(20)));
                 Write(g, v == 0 ? "Off" : $"{v * 100:0}%", Theme.Small, Theme.Text2, new Rectangle(x, y, w, S(20)), Theme.Right);
-                Slider(g, "volume:" + name, new Rectangle(x + S(26), y + S(18), w - S(20), S(24)), v / 2, k => { muted.Remove(name); var n = Math.Round(k * 40) / 20; volume[name] = Math.Abs(n - 1) < 0.08 ? 1 : n; Volumes(); }, mark: 0.5);
-                y += S(46);
+                Slider(g, "volume:" + label, new Rectangle(x + S(26), y + S(18), w - S(20), S(24)), v / most, k => { muted.Remove(name); var n = Math.Round(k * most * 20) / 20; volume[name] = Math.Abs(n - 1) < 0.04 * most ? 1 : n; Volumes(); }, mark: 1 / most);
+                y += S(44);
             }
+            if (p.Sounds.Count == 0) { Write(g, "Nothing to hear in this clip", Theme.Small, Theme.Text2, new Rectangle(x, y, w, S(24))); y += S(28); }
+            else Loud(Everything, "Everything", 3);
+            if (p.Sounds.Count > 1) foreach (var t in p.Sounds) Loud(t.Name, t.Name == "" ? "Other sound" : t.Name, 2);
             y += S(8);
+
+            if (keys != null)
+            {
+                Write(g, "Keyboard and mouse", Theme.Strong, Theme.TextMain, new Rectangle(x, y, w - S(50), S(24)));
+                Toggle(g, "keys-on", new Rectangle(x, y, w, S(24)), !keysOff, on => { keysOff = !on; Invalidate(); });
+                Write(g, keysOff ? "Won't be in what you save" : "Drag it where you want it", Theme.Small, Theme.Text2, new Rectangle(x, y + S(22), w, S(20)));
+                y += S(54);
+            }
         }
+
+        Write(g, "Zoom", Theme.Strong, Theme.TextMain, new Rectangle(x, y, w, S(24)));
+        if (Zoomed) { int bw = WidthOf("Back to 100%", Theme.Strong) + S(20); Button(g, "zoom-off", new Rectangle(x + w + S(8) - bw, y - S(2), bw, S(28)), "Back to 100%", () => ZoomTo(1, video.Location), Look.Quiet); }
+        else Write(g, "Scroll on the picture", Theme.Small, Theme.Text2, new Rectangle(x, y, w, S(24)), Theme.Right);
+        y += S(28);
+        Slider(g, "zoom", new Rectangle(x - S(8), y, w - S(38), S(24)), Math.Log(ZoomedBy) / Math.Log(MostZoom), v => ZoomTo(MathF.Pow(MostZoom, (float)v), new(video.X + video.Width / 2, video.Y + video.Height / 2)));
+        Write(g, $"{ZoomedBy * 100:0}%", Theme.Small, Theme.Text2, new Rectangle(x, y, w, S(24)), Theme.Right);
+        y += S(38);
 
         Write(g, "Crop", Theme.Strong, Theme.TextMain, new Rectangle(x, y, w, S(24)));
         y += S(30);
@@ -481,13 +659,16 @@ sealed class EditorPage : ClipCanvas
                 AskText("How big may it get, in MB?", now < 0 ? $"{maxBytes / 1e6:0.#}" : "25", "Set", t => { if (double.TryParse(t.Replace("MB", "", StringComparison.OrdinalIgnoreCase).Trim(), out var mb) && mb is >= 0.5 and <= 100_000) { maxBytes = (long)(mb * 1e6); Invalidate(); } else Say("That's not a size I can use"); });
             }) + S(4);
             var (text, warn) = SizeText();
-            y += Paragraph(g, text, Theme.Small, warn ? Theme.Warning : Theme.Text2, x, y, w);
+            y += Paragraph(g, text, Theme.Small, warn ? Theme.Warning : Theme.Text2, x, y, w) + S(8);
         }
+        var seen = ScrollView;
+        EndScroll(g, y);
+        if (y > seen.Bottom) using (var line = new Pen(Theme.Line)) g.DrawLine(line, r.X, seen.Bottom, r.Right - 1, seen.Bottom);
 
-        int by = r.Bottom - S(18) - S(40);
-        bool changed = Edited;
-        Button(g, "save", new Rectangle(x, by, w, S(40)), "Save", Save, Look.Primary, Glyphs.Save, changed, tip: changed ? "Ctrl+S" : "Nothing's changed yet");
-        if (changed && by - S(40) > y) Button(g, "undo", new Rectangle(x, by - S(40), w, S(34)), "Undo everything", Undo, Look.Quiet, Glyphs.Undo);
+        bool worth = Edited || WithKeys;
+        int back = Edited ? S(46) : 0;
+        if (back > 0) Button(g, "undo", new Rectangle(x, by, S(40), S(40)), "", Undo, glyph: Glyphs.Undo, tip: "Undo everything");
+        Button(g, "save", new Rectangle(x + back, by, w - back, S(40)), "Save", Save, Look.Primary, Glyphs.Save, worth, tip: worth ? "Ctrl+S" : "Nothing's changed yet");
     }
 
     int Chips(Graphics g, string id, int x, int y, int w, int columns, string[] items, int picked, Action<int> pick)
@@ -506,7 +687,7 @@ sealed class EditorPage : ClipCanvas
         return y + ((items.Length + columns - 1) / columns) * (h + gap);
     }
 
-    void Volumes() { foreach (var t in player!.Sounds) player.Volume[t.Name] = VolumeOf(t.Name); Invalidate(); }
+    void Volumes() { foreach (var t in player!.Sounds) player.Volume[t.Name] = VolumeOf(t.Name); player.Overall = (float)VolumeOf(Everything); Invalidate(); }
 
     /// <summary>What the file will be like.</summary>
     (string Text, bool Warn) SizeText()
@@ -515,20 +696,21 @@ sealed class EditorPage : ClipCanvas
         double length = to - from;
         if (maxBytes > 0)
         {
-            var c = shape == "Off" ? new RECT(0, 0, p.Width, p.Height) : CropPixels();
-            var fit = Exporter.Plan(c.Width, c.Height, p.Fps, length, maxBytes, p.Sounds.Any(t => VolumeOf(t.Name) > 0));
+            var c = Final;
+            var fit = Exporter.Plan(c.Width, c.Height, p.Fps, length, maxBytes, VolumeOf(Everything) > 0 && p.Sounds.Any(t => VolumeOf(t.Name) > 0));
             var who = maxBytes switch { 10_000_000 => "Fits Discord without Nitro. ", 50_000_000 => "Fits Discord with Nitro Basic. ", 500_000_000 => "Fits Discord with Nitro. ", _ => "" };
             return fit.Rough ? ($"{who}That's a lot of clip for so little space, so it'll look rough. Trim it shorter for a better picture.", true) : ($"{who}It'll be {fit.Text}, with all sound in one track.", false);
         }
         int a = Math.Clamp((int)(from * p.Fps), 0, sizes.Length - 1), z = Math.Clamp((int)(to * p.Fps), a, sizes.Length - 1);
-        double bytes = sizes[z] - sizes[a], sound = p.File.Tracks.Count(t => !t.Video && VolumeOf(t.Name) > 0) * 24_000 * length;
+        double bytes = sizes[z] - sizes[a], sound = VolumeOf(Everything) == 0 ? 0 : p.File.Tracks.Count(t => !t.Video && !t.Unused && VolumeOf(t.Name) > 0) * 24_000 * length;
         if (Cropped) bytes *= crop.Width * crop.Height / ((double)p.Width * p.Height);
-        return ($"About {Bytes((long)(bytes + sound))}{(Cropped ? "" : ", exactly the same picture quality")}.", false);
+        return ($"About {Bytes((long)(bytes + sound))}{(Cropped || Zoomed || WithKeys ? "" : ", exactly the same picture quality")}.", false);
     }
 
     void Undo()
     {
-        volume.Clear(); muted.Clear(); shape = "Off"; maxBytes = 0;
+        volume.Clear(); muted.Clear(); shape = "Off"; maxBytes = 0; keysOff = false; keysAt = null;
+        zoom = new(0, 0, SourceWidth, SourceHeight);
         if (player != null) { from = 0; to = player.Length; player.From = 0; player.To = to; Volumes(); }
         Invalidate();
     }
@@ -537,44 +719,29 @@ sealed class EditorPage : ClipCanvas
 
     void Save()
     {
-        if (!Edited || Busy) return;
+        if (!Edited && !WithKeys || Busy) return;
         player?.Pause();
-        Ask("Save your edit", "Replace the original with it, or keep both? A replaced original goes to the Recycle Bin.",
+        Ask("Save your edit", "Replace the original with it, or keep both? A replaced original goes to the Recycle Bin." + (WithKeys ? " The keyboard and mouse become part of the picture. Only the original lets you move them again." : ""),
             ("Cancel", Look.Normal, null), ("Replace original", Look.Normal, () => Go(true)), ("New copy", Look.Primary, () => Go(false)));
     }
 
     async void Go(bool replace)
     {
         if (picture != null) { SavePicture(replace); return; }
-        var edit = new Edit.Edit { From = from, To = to >= player!.Length - 0.001 ? 0 : to, MaxBytes = maxBytes, Crop = Cropped ? CropPixels() : null };
-        foreach (var t in player.Sounds) edit.Volume[t.Name] = VolumeOf(t.Name);
-        var folder = Path.GetDirectoryName(clip.Path)!;
-        var target = replace ? clip.Path + ".new" : Library.Free(folder, CopyName(), ".mp4");
-        saving = new CancellationTokenSource();
-        progress = 0;
-        Invalidate();
-        Exception? wrong = null;
-        var done = new TaskCompletionSource();
-        new Thread(() =>
+        var target = replace ? clip.Path + ".new" : Library.Free(Path.GetDirectoryName(clip.Path)!, CopyName(), ".mp4");
+        if (await Make("Saving", clip.Path, Changes(), target)) Finish(target, replace);
+    }
+
+    /// <summary>Everything that was changed here.</summary>
+    Edit.Edit Changes()
+    {
+        var e = new Edit.Edit
         {
-            Com.RoInitialize(1);
-            try { Exporter.Run(clip.Path, edit, target, p => { progress = p; NewFrame(); }, saving.Token); }
-            catch (Exception e) { wrong = e; }
-            done.SetResult();
-        }) { IsBackground = true, Name = "Saving an edit" }.Start();
-        await done.Task;
-        bool cancelled = saving.IsCancellationRequested;
-        saving.Dispose(); saving = null;
-        Invalidate();
-        if (wrong != null)
-        {
-            try { File.Delete(target); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
-            if (cancelled) { Say("Cancelled, nothing was saved"); return; }
-            Log.Error("Saving an edit", wrong);
-            Ask("That didn't work", wrong is InvalidOperationException ? wrong.Message : wrong is IOException ? "The file couldn't be written. Is the drive full?" : "The clip couldn't be saved. Your original is untouched.", ("OK", Look.Primary, null));
-            return;
-        }
-        Finish(target, replace);
+            From = from, To = to >= player!.Length - 0.001 ? 0 : to, MaxBytes = maxBytes, Overall = VolumeOf(Everything),
+            Zoom = Zoomed ? zoom : null, Crop = Cropped ? CropPixels() : null, Keys = WithKeys ? KeysSpot : null,
+        };
+        foreach (var t in player.Sounds) e.Volume[t.Name] = VolumeOf(t.Name);
+        return e;
     }
 
     string CopyName() => clip.Name + (clip.Name.Contains(" edited", StringComparison.Ordinal) ? "" : " edited");
@@ -582,15 +749,18 @@ sealed class EditorPage : ClipCanvas
     void SavePicture(bool replace)
     {
         var target = replace ? clip.Path + ".new" : Library.Free(Path.GetDirectoryName(clip.Path)!, CopyName(), ".png");
-        try { using var b = CropPicture(); b.Save(target, ImageFormat.Png); }
+        try { using var b = FinalPicture(); b.Save(target, ImageFormat.Png); }
         catch (Exception e) when (e is IOException or System.Runtime.InteropServices.ExternalException or UnauthorizedAccessException) { Log.Error("Saving a picture", e); Say("Couldn't save it"); return; }
         Finish(target, replace);
     }
 
-    Bitmap CropPicture()
+    /// <summary>The screenshot, zoomed and cropped.</summary>
+    Bitmap FinalPicture()
     {
         var c = shape == "Off" ? new RECT(0, 0, picture!.Width, picture.Height) : CropPixels();
-        return picture!.Clone(new Rectangle(c.Left, c.Top, c.Width, c.Height), PixelFormat.Format24bppRgb);
+        if (!Zoomed) return picture!.Clone(new Rectangle(c.Left, c.Top, c.Width, c.Height), PixelFormat.Format24bppRgb);
+        float k = zoom.Width / picture!.Width;
+        return Scaled(new(zoom.X + c.Left * k, zoom.Y + c.Top * k, c.Width * k, c.Height * k), new(c.Width, c.Height));
     }
 
     /// <summary>The new file is complete. Puts it in its place and goes back to the list.</summary>
@@ -633,12 +803,12 @@ sealed class EditorPage : ClipCanvas
     protected override bool ProcessCmdKey(ref Message msg, Keys key)
     {
         if (Busy) return true;
-        if (Asking) return base.ProcessCmdKey(ref msg, key);
+        if (Asking || Typing) return base.ProcessCmdKey(ref msg, key);
         switch (key)
         {
             case Keys.Escape: GoBack(); return true;
             case Keys.Control | Keys.S: Save(); return true;
-            case Keys.Control | Keys.C: if (picture != null) CopyPicture(); else CopyFile(clip); return true;
+            case Keys.Control | Keys.C: CopyThis(); return true;
             case Keys.Delete: Delete(clip, () => { Close(); Window.Back(); }); return true;
         }
         if (player is not { } p) return base.ProcessCmdKey(ref msg, key);
@@ -657,17 +827,28 @@ sealed class EditorPage : ClipCanvas
         return base.ProcessCmdKey(ref msg, key);
     }
 
-    void CopyPicture()
+    /// <summary>Copies it the way it looks here.</summary>
+    void CopyThis()
     {
-        try { using var b = CropPicture(); Clipboard.SetImage(b); Say("Copied. Paste it wherever you want."); }
+        if (picture == null && player == null) return;
+        if (!Changed && !WithKeys) { CopyFile(clip.Path, clip.Picture); return; }
+        if (picture == null) { player!.Pause(); CopyWith(clip, Changes()); return; }
+#if SELFTEST
+        if (Copied != null) { using var c = FinalPicture(); Copied(c); return; }
+#endif
+        try { using var b = FinalPicture(); Clipboard.SetImage(b); Say("Copied. Paste it wherever you want."); }
         catch (System.Runtime.InteropServices.ExternalException e) { Log.Error("Copying", e); Say("Couldn't copy that"); }
     }
 
 #if SELFTEST
+    public RectangleF ZoomNow => zoom;
+
     /// <summary>A few changes, for a picture of the page with something going on.</summary>
     public void Try(string what)
     {
         if (what == "editor") { SetStart(2.4); SetEnd(9.7); muted.Add("Mic"); volume["Discord"] = 0.6; maxBytes = 10_000_000; Volumes(); player!.Seek(4.6); }
+        if (what is "keys" or "zoomed") player!.Seek(6.4);
+        if (what == "zoomed") ZoomTo(2.6f, new(video.X + video.Width * 0.62f, video.Y + video.Height * 0.4f));
         if (what is "vertical" or "picture") { Shape(what == "vertical" ? "9:16" : "1:1"); if (what == "vertical") Shape("4:3"); player?.Seek(3); }
     }
 #endif
@@ -683,7 +864,7 @@ sealed class EditorPage : ClipCanvas
 
     protected override void Dispose(bool disposing)
     {
-        if (disposing) { Close(); strip?.Dispose(); strip = null; }
+        if (disposing) { Close(); strip?.Dispose(); strip = null; view?.Dispose(); art.Dispose(); }
         base.Dispose(disposing);
     }
 }

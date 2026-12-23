@@ -4,8 +4,8 @@ using Microsoft.Win32.SafeHandles;
 
 namespace Encore.Media;
 
-/// <summary>Quick facts about a clip, for the list.</summary>
-public sealed record ClipInfo(double Seconds, int Width, int Height, double Fps, DateTime Created, string[] Sound);
+/// <summary>Quick facts about a clip, for the list. Keys: it has the keyboard and mouse with it, for this corner.</summary>
+public sealed record ClipInfo(double Seconds, int Width, int Height, double Fps, DateTime Created, string[] Sound, Corner? Keys = null);
 
 /// <summary>An MP4 file opened for reading: its tracks, and where every frame and piece of sound is.</summary>
 public sealed class Mp4Reader : IDisposable
@@ -17,6 +17,8 @@ public sealed class Mp4Reader : IDisposable
     /// <summary>For a recording that was cut off: where the last complete piece ends.</summary>
     public long GoodUntil { get; private set; }
     public bool Fragmented { get; private set; }
+    /// <summary>What was pressed during the clip, for the overlay. Null if it has none.</summary>
+    public KeyTrack? Keys { get; private set; }
 
     readonly List<uint> ids = [];
     readonly bool samples;
@@ -27,7 +29,7 @@ public sealed class Mp4Reader : IDisposable
         var v = r.Tracks.FirstOrDefault(t => t.Video);
         double seconds = r.Tracks.Count == 0 ? 0 : r.Tracks.Max(t => t.Seconds);
         double fps = v is { Table.Durations.List: { Count: > 0 } d } ? (double)v.Timescale / d.MaxBy(x => x.Count).Value : 0;
-        return new ClipInfo(seconds, v?.Width ?? 0, v?.Height ?? 0, fps, r.Created, [.. r.Tracks.Where(t => !t.Video).Select(t => t.Name)]);
+        return new ClipInfo(seconds, v?.Width ?? 0, v?.Height ?? 0, fps, r.Created, [.. r.Tracks.Where(t => !t.Video).Select(t => t.Name)], r.Keys?.Corner);
     }
 
     /// <summary>withSamples: also find every single sample, which takes a moment for a long recording.</summary>
@@ -77,9 +79,49 @@ public sealed class Mp4Reader : IDisposable
             if (type == "moov") { moov = Read(at + 8, size - 8); if (Tracks.Count == 0) Movie(moov); GoodUntil = at + size; }
             else if (type == "moof") { moof = Read(at + 8, size - 8); moofAt = at; Fragmented = true; }
             else if (type == "mdat" && moof != null) { Fragment(moof, moofAt); moof = null; GoodUntil = at + size; }
+            else if (type == KeyTrack.Box && size < 1 << 20) Overlay(Read(at + 8, size - 8));   // a recording that was cut off has them bit by bit
             at += size;
         }
         if (moov == null) throw new InvalidDataException("Not a finished MP4 file");
+    }
+
+    /// <summary>
+    /// Finds out which sound tracks have nothing on them at all. A track with sound gives itself away after a few packets,
+    /// an empty one has to be read to its end. If that takes too long, nothing is claimed about it.
+    /// </summary>
+    public void Listen(int milliseconds = 1000)
+    {
+        long until = Environment.TickCount64 + milliseconds;
+        var b = new byte[16 << 10];
+        foreach (var t in Tracks) if (!t.Video && t.Heard == null && Edit.AacDecoder.Works(t)) t.Heard = HasSound(t, b, until);
+    }
+
+    bool? HasSound(Track t, byte[] b, long until)
+    {
+        long from = 0; int filled = 0;
+        foreach (var (at, size) in Packets(t))
+        {
+            if (size < 3) return null;
+            if (at < from || at + 3 > from + filled)
+            {
+                if (Environment.TickCount64 > until) return null;
+                from = at; filled = RandomAccess.Read(File, b, at);
+                if (filled < 3) return null;
+            }
+            if (!Audio.AacEncoder.Empty(b.AsSpan((int)(at - from), 3))) return true;
+        }
+        return false;
+    }
+
+    static IEnumerable<(long At, int Size)> Packets(Track t)
+    {
+        if (t.Samples.Count > 0) { foreach (var s in t.Samples) yield return (s.Offset, s.Size); yield break; }
+        int i = 0;
+        foreach (var (start, count) in t.Table.Chunks)
+        {
+            long at = start;
+            for (int n = 0; n < count && i < t.Table.Count; n++, i++) { yield return (at, t.Table.Sizes[i]); at += t.Table.Sizes[i]; }
+        }
     }
 
     delegate void Visit(string type, int from, int to);
@@ -107,7 +149,14 @@ public sealed class Mp4Reader : IDisposable
             movieScale = U32(b, from + (b[from] == 1 ? 20 : 12));
         }
         else if (type == "trak") TrackBox(b, from, to);
+        else if (type == "udta") Each(b, from, to, (name, f, e) => { if (name == KeyTrack.Box) Overlay(b.AsSpan(f, e - f)); });
     });
+
+    void Overlay(ReadOnlySpan<byte> b)
+    {
+        var k = Keys ?? new();
+        if (k.Read(b) && k.Changes.Count > 0) Keys = k;
+    }
 
     uint movieScale = 1000;
 

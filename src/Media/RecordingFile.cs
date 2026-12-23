@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
 using Encore.Audio;
 using Encore.Core;
+using Encore.Engine;
 using Microsoft.Win32.SafeHandles;
 
 namespace Encore.Media;
@@ -30,6 +31,9 @@ public sealed unsafe class RecordingFile : IDisposable
     int number = 1;
     Track video = null!;
     readonly List<Track> tracks = [];
+    readonly KeyLog? log;
+    readonly KeyTrack keys = new();
+    long keysUntil = long.MinValue;
     readonly List<SoundLine> lines = [];
     readonly List<(long From, long To, long At)> pieces = [];
     int[] pieceOf = [];
@@ -57,9 +61,10 @@ public sealed unsafe class RecordingFile : IDisposable
     public long Duration => Interlocked.Read(ref videoAt);
     public long Bytes => Interlocked.Read(ref end);
 
-    public RecordingFile(string target, VideoFormat f, int[] sound)
+    /// <summary>pressed: what the overlay will show, if there is one. corner: where.</summary>
+    public RecordingFile(string target, VideoFormat f, int[] sound, KeyLog? pressed = null, Corner corner = default)
     {
-        path = target; format = f; soundTracks = sound;
+        path = target; format = f; soundTracks = sound; log = pressed; keys.Corner = corner;
         writer = new Thread(Run) { IsBackground = true, Name = "Recording", Priority = ThreadPriority.AboveNormal };
         writer.Start();
     }
@@ -211,6 +216,7 @@ public sealed unsafe class RecordingFile : IDisposable
         var part = parts[line + 1];
         part.Items.Add((default, data, data.Length, AacEncoder.Frame, true));
         part.Bytes += data.Length;
+        lines[line].Hear(data);
         lines[line].Track.Table.Add(data.Length, AacEncoder.Frame);
     }
 
@@ -220,7 +226,9 @@ public sealed unsafe class RecordingFile : IDisposable
         lastFlush = Clock.Now;
         if (parts.All(p => p.Items.Count == 0)) return;
         var b = new Boxes();
+        AddKeys(b);
         var offsets = new int[parts.Length];
+        int moof = b.Length;
         b.Box("moof", () =>
         {
             b.Full("mfhd", 0, 0, () => b.U32(number++));
@@ -242,10 +250,10 @@ public sealed unsafe class RecordingFile : IDisposable
                 });
             }
         });
-        int head = b.Length, total = parts.Sum(p => p.Bytes);
+        int total = parts.Sum(p => p.Bytes);
         b.U32(total + 8).Tag("mdat");
         long at = end + b.Length;
-        int rel = b.Length;
+        int rel = b.Length - moof;
         for (int i = 0; i < parts.Length; i++)
         {
             if (parts[i].Items.Count == 0) continue;
@@ -274,6 +282,18 @@ public sealed unsafe class RecordingFile : IDisposable
             Interlocked.Exchange(ref end, o.Position);
         }
         if (number % 5 == 0 && Free(path) is { } free && free < MinimumFree) OutOfSpace = true;
+    }
+
+    /// <summary>What was pressed since the last piece, up to the newest frame.</summary>
+    void AddKeys(Boxes b)
+    {
+        if (log == null) return;
+        int had = keys.Changes.Count;
+        long until = holding ? held.Time : pieces[^1].To;
+        if (until <= keysUntil) return;
+        log.Fill(keys, pieces, keysUntil, until);
+        keysUntil = until;
+        if (keys.Changes.Count > had) b.Box(KeyTrack.Box, () => b.Bytes(keys.ToBytes(had)));
     }
 
     public static long? Free(string path)
@@ -310,7 +330,7 @@ public sealed unsafe class RecordingFile : IDisposable
                 for (int i = 0; i < lines.Count; i++) for (int n = lines[i].Needed(videoAt) - lines[i].Track.Table.Count; n > 0; n--) Put(i, AacEncoder.Silence);
                 Flush();
             }
-            Seal(file, end, tracks, created);
+            Seal(file, end, tracks, created, keys);
         }
         finally
         {
@@ -323,13 +343,14 @@ public sealed unsafe class RecordingFile : IDisposable
     }
 
     /// <summary>Writes the normal index at the end and hides the one-second pieces inside one big data box.</summary>
-    static void Seal(SafeFileHandle f, long end, List<Track> tracks, DateTime created)
+    static void Seal(SafeFileHandle f, long end, List<Track> tracks, DateTime created, KeyTrack? keys)
     {
+        tracks.RemoveAll(t => t.Unused);
         RandomAccess.SetLength(f, end);
         var start = new Boxes();
         Mp4Writer.FileType(start, tracks);
         var b = new Boxes();
-        Mp4Writer.Movie(b, tracks, created, end > 0xF000_0000L);
+        Mp4Writer.Movie(b, tracks, created, end > 0xF000_0000L, keys is { Changes.Count: > 0 } ? keys : null);
         RandomAccess.Write(f, b.Written, end);
         RandomAccess.FlushToDisk(f);
         var big = new Boxes();
@@ -341,14 +362,14 @@ public sealed unsafe class RecordingFile : IDisposable
     public static string? Recover(string unfinished)
     {
         var target = unfinished[..^Unfinished.Length];
-        List<Track> tracks; long good; bool open; DateTime made = File.GetCreationTime(unfinished);
-        using (var r = new Mp4Reader(unfinished, false)) { tracks = r.Tracks; good = r.GoodUntil; open = r.Fragmented; }
+        List<Track> tracks; long good; bool open; DateTime made = File.GetCreationTime(unfinished); KeyTrack? keys;
+        using (var r = new Mp4Reader(unfinished, false)) { r.Listen(10_000); tracks = r.Tracks; good = r.GoodUntil; open = r.Fragmented; keys = r.Keys; }
         if (open)
         {
             tracks.RemoveAll(t => t.Table.Count == 0);
             if (!tracks.Any(t => t.Video)) { File.Delete(unfinished); return null; }
             using var f = File.OpenHandle(unfinished, FileMode.Open, FileAccess.ReadWrite, FileShare.Read);
-            Seal(f, good, tracks, made);
+            Seal(f, good, tracks, made, keys);
         }
         else if (tracks.All(t => t.Duration == 0)) { File.Delete(unfinished); return null; }   // stopped before the first second was written
         for (int i = 2; File.Exists(target); i++) target = System.IO.Path.Combine(System.IO.Path.GetDirectoryName(unfinished)!, $"{System.IO.Path.GetFileNameWithoutExtension(unfinished[..^Unfinished.Length])} ({i}).mp4");

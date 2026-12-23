@@ -15,12 +15,35 @@ public sealed class Edit
     public double From, To;
     /// <summary>Volume by sound track name. Left out = 1, muted = 0.</summary>
     public Dictionary<string, double> Volume = [];
-    /// <summary>The part of the picture to keep, in the clip's own pixels.</summary>
+    /// <summary>Comes on top of every track's own volume.</summary>
+    public double Overall = 1;
+    /// <summary>The part of the picture that's scaled up to fill all of it, in the clip's own pixels.</summary>
+    public RectangleF? Zoom;
+    /// <summary>The part of the picture to keep, in pixels. Comes after the zoom: what's cropped is what you see then.</summary>
     public RECT? Crop;
+    /// <summary>Where the pressed keys are drawn onto it, see KeyOverlay.Spot. Null leaves them out.</summary>
+    public PointF? Keys;
     /// <summary>The file may not get bigger than this (Discord). 0 = no limit.</summary>
     public long MaxBytes;
 
-    public double VolumeOf(Track t) => Volume.GetValueOrDefault(t.Name, 1);
+    public double VolumeOf(Track t) => Volume.GetValueOrDefault(t.Name, 1) * Overall;
+
+    /// <summary>The part of the clip's own picture that's still there in the end. Null when that's all of it.</summary>
+    public RECT? Part(int width, int height)
+    {
+        if (Zoom is not { } z) return Crop;
+        var c = Crop ?? new RECT(0, 0, width, height);
+        float k = z.Width / width;
+        return Whole(new RectangleF(z.X + c.Left * k, z.Y + c.Top * k, c.Width * k, c.Height * k), width, height);
+    }
+
+    /// <summary>The nearest whole pixels, inside the picture. Step 2 where they're taken over one by one: a video's colors come in blocks of four.</summary>
+    public static RECT Whole(RectangleF r, int width, int height, int step = 1)
+    {
+        int w = Math.Clamp((int)Math.Round(r.Width / step) * step, step, width / step * step), h = Math.Clamp((int)Math.Round(r.Height / step) * step, step, height / step * step);
+        int x = Math.Clamp((int)Math.Round(r.X / step) * step, 0, width - w), y = Math.Clamp((int)Math.Round(r.Y / step) * step, 0, height - h);
+        return new RECT(x, y, x + w, y + h);
+    }
 }
 
 /// <summary>
@@ -82,6 +105,7 @@ public static unsafe class Exporter
     public static void Run(string source, Edit edit, string target, Action<double>? progress = null, CancellationToken cancel = default)
     {
         using var r = new Mp4Reader(source);
+        r.Listen();
         var v = r.Tracks.First(t => t.Video);
         long limit = edit.MaxBytes;
         double squeeze = 1;
@@ -111,27 +135,27 @@ public static unsafe class Exporter
         if (first >= last) throw new InvalidOperationException("There's nothing left to save");
         double begins = Math.Max(0, (times[first] - v.Skip) / (double)v.Timescale), length = (times[last] - times[first]) / (double)v.Timescale;
 
-        var sounds = r.Tracks.Where(t => !t.Video).ToList();
+        var sounds = r.Tracks.Where(t => !t.Video && !t.Unused).ToList();
         var parts = sounds.Where(t => t.Name != AudioEngine.Names[AudioEngine.All]).ToList();
         if (parts.Count == 0) parts = sounds;
         bool audible = parts.Any(t => edit.VolumeOf(t) > 0);
 
         var tracks = new List<Track>();
         int fps = Fps(v);
+        var look = new Look(edit.Part(v.Width, v.Height), edit.Zoom != null, edit.Keys == null ? null : r.Keys, edit.Keys ?? default);
+        var (width, height) = edit.Crop is { } c ? (c.Width, c.Height) : (v.Width, v.Height);
         if (edit.MaxBytes > 0)
         {
-            var (w, h) = edit.Crop is { } c ? (c.Width, c.Height) : (v.Width, v.Height);
-            var fit = Plan(w, h, fps, length, (long)(edit.MaxBytes * squeeze), audible);
+            var fit = Plan(width, height, fps, length, (long)(edit.MaxBytes * squeeze), audible);
             Log.Write($"Shrinking to {fit.Text}, {fit.VideoKbps} + {fit.SoundKbps} kbps");
             var cfg = new EncoderConfig(fit.Width, fit.Height, fit.Fps, false, 0, fit.VideoKbps * 2) { AverageKbps = fit.VideoKbps, BFrames = 2, Preset = 6, Lookahead = 20, TwoPass = true };
-            tracks.Add(Again(v, times, first, last, cfg, edit.Crop, fps / fit.Fps, spool, progress, cancel));
+            tracks.Add(Again(v, times, first, last, cfg, look, fps / fit.Fps, spool, progress, cancel));
             if (audible) tracks.Add(Mix(AudioEngine.Names[AudioEngine.All], parts, edit, begins, length, fit.SoundKbps, spool, cancel));
             return tracks;
         }
 
         bool plain = v.Table.Shifts.List.All(x => x.Value == 0);
-        if (edit.Crop is { } crop) tracks.Add(Again(v, times, first, last, Same(v, times, crop.Width, crop.Height, fps), crop, 1, spool, progress, cancel));
-        else tracks.Add((plain ? Copy(v, times, first, last, fps, spool, cancel) : null) ?? Again(v, times, first, last, Same(v, times, v.Width, v.Height, fps), null, 1, spool, progress, cancel));
+        tracks.Add((plain && look.Untouched ? Copy(v, times, first, last, fps, spool, cancel) : null) ?? Again(v, times, first, last, Same(v, times, width, height, fps), look, 1, spool, progress, cancel));
 
         bool changed = parts.Any(t => edit.VolumeOf(t) != 1);
         foreach (var t in sounds)
@@ -191,7 +215,7 @@ public static unsafe class Exporter
             using var gpu = new Gpu();
             if (Twin(gpu, v, fps) is not { } cfg) return null;
             using var d = new VideoDecoder(gpu, v);
-            foreach (var s in Encode(gpu, d, times, first, key, cfg, null, 1, spool, null, cancel).Samples) o.Add(s);
+            foreach (var s in Encode(gpu, d, times, first, key, cfg, new(null, false, null, default), 1, spool, null, cancel).Samples) o.Add(s);
         }
         for (int i = key; i < last; i++) o.Add(v.Samples[i]);
         return o;
@@ -213,11 +237,45 @@ public static unsafe class Exporter
         return null;
     }
 
-    static Track Again(Track v, long[] times, int first, int last, EncoderConfig cfg, RECT? crop, int every, Spool spool, Action<double> progress, CancellationToken cancel)
+    /// <summary>What happens to the picture on the way. Keys: what was pressed, to be drawn on it at this spot.</summary>
+    sealed record Look(RECT? Part, bool Fill, KeyTrack? Keys, PointF Spot) { public bool Untouched => Part == null && Keys == null; }
+
+    /// <summary>The overlay as it's laid on each picture. Only drawn again when another key is pressed.</summary>
+    sealed class Sticker : IDisposable
+    {
+        readonly Gpu gpu;
+        readonly KeyOverlay art = new();
+        readonly Size size;
+        nint texture;
+        ulong? shown;
+        public nint Texture => texture;
+        public RECT Place { get; }
+
+        public Sticker(Gpu gpu, PointF spot, int width, int height)
+        {
+            this.gpu = gpu;
+            Place = Edit.Whole(KeyOverlay.Place(spot, width, height), width, height, 2);
+            size = new Size(Place.Width, Place.Height);
+            texture = gpu.CreateTexture(size.Width, size.Height, Dxgi.Bgra8, 0x20);
+        }
+
+        public void Show(ulong down)
+        {
+            if (shown == down) return;
+            var b = art.Picture(size, down);
+            var d = b.LockBits(new Rectangle(Point.Empty, size), System.Drawing.Imaging.ImageLockMode.ReadOnly, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+            try { gpu.Write(texture, d.Scan0, d.Stride); } finally { b.UnlockBits(d); }
+            shown = down;
+        }
+
+        public void Dispose() { Com.Release(ref texture); art.Dispose(); }
+    }
+
+    static Track Again(Track v, long[] times, int first, int last, EncoderConfig cfg, Look look, int every, Spool spool, Action<double> progress, CancellationToken cancel)
     {
         using var gpu = new Gpu();
         using var d = new VideoDecoder(gpu, v);
-        var (samples, header) = Encode(gpu, d, times, first, last, cfg, crop, every, spool, progress, cancel);
+        var (samples, header) = Encode(gpu, d, times, first, last, cfg, look, every, spool, progress, cancel);
         var o = Like(v, cfg.Width, cfg.Height, Track.ForVideo(new VideoFormat(cfg.Width, cfg.Height, cfg.Fps, cfg.Hevc, header)).Entry);
         // With B-frames some are stored before others that are shown first. Start later by as much as the worst one needs.
         o.Skip = -Math.Min(0, samples.Count == 0 ? 0 : samples.Min(s => s.Shift));
@@ -227,7 +285,7 @@ public static unsafe class Exporter
     }
 
     /// <summary>Plays frames first..last and encodes them. every: 2 keeps every other frame.</summary>
-    static (List<Sample> Samples, byte[] Header) Encode(Gpu gpu, VideoDecoder d, long[] times, int first, int last, EncoderConfig cfg, RECT? crop, int every, Spool spool, Action<double>? progress, CancellationToken cancel)
+    static (List<Sample> Samples, byte[] Header) Encode(Gpu gpu, VideoDecoder d, long[] times, int first, int last, EncoderConfig cfg, Look look, int every, Spool spool, Action<double>? progress, CancellationToken cancel)
     {
         // Which frames, and when each is shown in the new clip
         var pick = new List<int>();
@@ -247,6 +305,8 @@ public static unsafe class Exporter
 
         using var e = new NvEncoder(gpu, cfg, Take);
         using var scale = new Scaler(gpu, cfg.Width, cfg.Height, Dxgi.YuvStudio709, Dxgi.YuvStudio709);
+        using var sticker = look.Keys == null ? null : new Sticker(gpu, look.Spot, cfg.Width, cfg.Height);
+        double Moment(int n) => (times[n < pick.Count ? pick[n] : last] - d.Track.Skip) / d.Rate;
         long want = d.Units(times[pick[0]]), slack = d.Units((long)(d.Rate / cfg.Fps / 4));
         d.Start(d.KeyBefore(want + slack));
         int keyEvery = cfg.Fps * 2;
@@ -258,7 +318,8 @@ public static unsafe class Exporter
             if (p.Time < d.Units(times[pick[n]]) - slack) continue;
             nint t;
             while ((t = e.NextTexture(1000)) == 0) cancel.ThrowIfCancellationRequested();
-            scale.Draw(p.Texture, p.Slice, d.Width, d.Height, t, crop);
+            sticker?.Show(look.Keys!.During(Moment(n), Moment(n + 1)));
+            scale.Draw(p.Texture, p.Slice, d.Width, d.Height, t, look.Part, look.Fill, sticker?.Texture ?? 0, sticker?.Place ?? default);
             while (!e.Encode(n, n % keyEvery == 0, 1000)) cancel.ThrowIfCancellationRequested();
             n++;
             if (n % 30 == 0) progress?.Invoke((double)n / pick.Count);

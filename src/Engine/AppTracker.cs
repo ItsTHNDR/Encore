@@ -36,7 +36,13 @@ public sealed class AppTracker : IDisposable
         thread.Start();
     }
 
-    readonly record struct Candidate(nint Window, uint Pid, bool Full);
+    /// <summary>The game that has the keyboard right now, and the monitor it's on.</summary>
+    public sealed record InFront(nint Window, string Device);
+    volatile InFront? front;
+    volatile bool wantFront;
+    /// <summary>Null when it isn't a game, or nobody wants to know. Up to half a second old.</summary>
+    public InFront? Front => front;
+    public bool WantFront { set => wantFront = value; }
 
     static readonly uint Me = (uint)Environment.ProcessId;
 
@@ -64,24 +70,40 @@ public sealed class AppTracker : IDisposable
             bool fills = full || zoomed || area >= 0.93 * b.Width * b.Height;
             if (!fills && h != front) return true;   // a window in the corner only counts if it's a game being played
 
-            var cls = Win32.ClassName(h);
-            if (SkipClasses.Contains(cls) || Win32.IsCloaked(h)) return true;
-            Win32.GetWindowThreadProcessId(h, out uint pid);
-            if (pid == Me) return true;
-            if (cls == "ApplicationFrameWindow") Win32.EnumChildWindows(h, (c, _) => { Win32.GetWindowThreadProcessId(c, out uint p); if (p != pid) { pid = p; return false; } return true; }, 0);
-            if (Win32.ExePath(pid) is not { } exe) return true;
-            var app = AppNames.Of(exe, Win32.Title(h), cls, full && !zoomed);
-            if (fills || app.Game) found[m.Device] = app;
+            if (Whose(h, full && !zoomed) is { } app && (fills || app.Game)) found[m.Device] = app;
             return true;
         }, 0);
         foreach (var m in monitors) found.TryAdd(m.Device, AppId.Desktop);
         return found;
     }
 
+    /// <summary>The program a window belongs to. fullscreen: it covers the taskbar too. Null for parts of Windows and for Encore.</summary>
+    static AppId? Whose(nint h, bool fullscreen)
+    {
+        var cls = Win32.ClassName(h);
+        if (SkipClasses.Contains(cls) || Win32.IsCloaked(h)) return null;
+        Win32.GetWindowThreadProcessId(h, out uint pid);
+        if (pid == Me) return null;
+        if (cls == "ApplicationFrameWindow") Win32.EnumChildWindows(h, (c, _) => { Win32.GetWindowThreadProcessId(c, out uint p); if (p != pid) { pid = p; return false; } return true; }, 0);
+        return Win32.ExePath(pid) is { } exe ? AppNames.Of(exe, Win32.Title(h), cls, fullscreen) : null;
+    }
+
+    static InFront? Playing()
+    {
+        var h = Win32.GetForegroundWindow();
+        if (h == 0 || !Win32.IsWindowVisible(h) || Win32.IsIconic(h) || !Win32.GetWindowRect(h, out var r)) return null;
+        var on = Win32.MonitorFromWindow(h, 2);
+        if (Monitors.Current.FirstOrDefault(m => m.Handle == on) is not { } m) return null;
+        var b = m.Bounds;
+        bool full = r.Left <= b.Left && r.Top <= b.Top && r.Right >= b.Right && r.Bottom >= b.Bottom && !Win32.IsZoomed(h);
+        return Whose(h, full) is { Game: true } ? new(h, m.Device) : null;
+    }
+
     void Sample()
     {
         var now = Clock.Now;
         var apps = Look();
+        front = wantFront ? Playing() : null;
         lock (gate)
             foreach (var (device, app) in apps)
             {

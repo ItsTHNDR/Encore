@@ -142,6 +142,7 @@ public sealed class RecordingEngine : IDisposable
     readonly ManualResetEvent stop = new(false);
     readonly AutoResetEvent nudge = new(false);
     readonly AppTracker tracker = new();
+    readonly KeyWatch pressed;
     volatile Channel[] channels = [];
     volatile AudioEngine? audio;
     volatile AppSettings settings;
@@ -159,6 +160,7 @@ public sealed class RecordingEngine : IDisposable
         settings = s;
         memory = new ReplayMemory(memoryLimit > 0 ? memoryLimit : ReplayMemory.DefaultLimit(), System.IO.Path.Combine(System.IO.Path.GetTempPath(), Paths.Scratch ? "EncoreTest" : "Encore"));
         sound = new PacketBuffer(memory);
+        pressed = new KeyWatch(tracker);
         Monitors.Refresh();
         lock (gate) Arrange();
         keeper = new Thread(Keep) { IsBackground = true, Name = "Keeper" };
@@ -221,6 +223,15 @@ public sealed class RecordingEngine : IDisposable
         else if (!listen && audio != null) { audio.Dispose(); audio = null; sound.Clear(); }
         else audio?.Apply(s.ForAudio());
         if (audio is { } listening) listening.Busy = sessions.Length > 0;
+        pressed.Keep = Interlocked.Read(ref keep);
+        pressed.On = s.Overlay && listen;
+    }
+
+    /// <summary>For the overlay: what was pressed during these stretches of time. Null if no game was played on that monitor.</summary>
+    KeyTrack? Pressed(Channel c, AppSettings s, List<(long From, long To, long At)> pieces)
+    {
+        var t = new KeyTrack { Corner = s.OverlayCorner };
+        return s.Overlay && pressed.Of(c.Device).Fill(t, pieces) ? t : null;
     }
 
     AudioEngine NewAudio()
@@ -409,11 +420,11 @@ public sealed class RecordingEngine : IDisposable
                     {
                         var id = tracker.Decide(c.Device, video[0].Time, to, false);
                         if (first) app = id.Name;
-                        foreach (var (tracks, _, _) in ClipBuilder.Build(video, audio, Sounds(s), to))
+                        foreach (var (tracks, pieces) in ClipBuilder.Build(video, audio, Sounds(s), to))
                         {
                             if (tracks[0].Seconds < 0.5 && files.Count > 0) continue;
                             var path = s.NewFile(ClipKind.Replay, id.Name, when, c.Main ? null : Monitors.Current.FirstOrDefault(m => m.Device == c.Device)?.Number ?? 2);
-                            Mp4Writer.Write(path, tracks, when);
+                            Mp4Writer.Write(path, tracks, when, keys: Pressed(c, s, pieces));
                             files.Add(path);
                             if (first) length = Math.Max(length, tracks[0].Seconds);
                         }
@@ -468,7 +479,7 @@ public sealed class RecordingEngine : IDisposable
         if (Of(c.Main) is not { Stopping: false } now) return null;
         var app = tracker.Latest(c.Device).Name;
         var path = settings.NewFile(ClipKind.Recording, app, DateTime.Now, c.Main ? null : Monitors.Current.FirstOrDefault(m => m.Device == c.Device)?.Number ?? 2);
-        var file = new RecordingFile(path, f, Sounds(settings));
+        var file = new RecordingFile(path, f, Sounds(settings), pressed.Of(c.Device), settings.OverlayCorner);
         if (now.Paused) file.Pause(now.PausedAt);
         return file;
     }
@@ -729,6 +740,7 @@ public sealed class RecordingEngine : IDisposable
             channels = [];
         }
         sound.Dispose();
+        pressed.Dispose();
         tracker.Dispose();
         memory.Dispose();
     }

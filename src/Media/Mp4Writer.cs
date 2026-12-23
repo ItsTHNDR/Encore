@@ -10,7 +10,7 @@ public static unsafe class Mp4Writer
     const int MovieScale = 1000;
 
     /// <summary>Writes to a temporary name next to path and renames it at the end, so a half-written file never shows up as a clip.</summary>
-    public static void Write(string path, List<Track> tracks, DateTime created, Action<double>? progress = null, CancellationToken cancel = default)
+    public static void Write(string path, List<Track> tracks, DateTime created, Action<double>? progress = null, CancellationToken cancel = default, KeyTrack? keys = null)
     {
         var tmp = path + ".part";
         try
@@ -20,9 +20,9 @@ public static unsafe class Mp4Writer
             foreach (var t in tracks) foreach (var s in t.Samples) media += s.Size;
             bool big = media > 0xF000_0000L;
             Place(tracks, order, 0);
-            int size = Header(tracks, created, big).Length;   // only the number of pieces matters for this, not where they are
+            int size = Header(tracks, created, big, keys).Length;   // only the number of pieces matters for this, not where they are
             Place(tracks, order, size + 16);
-            var head = Header(tracks, created, big);
+            var head = Header(tracks, created, big, keys);
 
             using var f = File.OpenHandle(tmp, FileMode.Create, FileAccess.Write, FileShare.None, FileOptions.None, head.Length + 16 + media);
             RandomAccess.Write(f, head, 0);
@@ -133,11 +133,11 @@ public static unsafe class Mp4Writer
         }
     }
 
-    static byte[] Header(List<Track> tracks, DateTime created, bool big)
+    static byte[] Header(List<Track> tracks, DateTime created, bool big, KeyTrack? keys)
     {
         var b = new Boxes();
         FileType(b, tracks);
-        Movie(b, tracks, created, big);
+        Movie(b, tracks, created, big, keys);
         return b.ToArray();
     }
 
@@ -145,7 +145,7 @@ public static unsafe class Mp4Writer
         b.Box("ftyp", () => b.Tag("isom").U32(0x200).Tag("isom").Tag("iso2").Tag(tracks.Any(t => t.Video && t.Entry.AsSpan(4, 4).SequenceEqual("hvc1"u8)) ? "hvc1" : "avc1").Tag("mp41"));
 
     /// <summary>The index of a finished file.</summary>
-    public static void Movie(Boxes b, List<Track> tracks, DateTime created, bool big)
+    public static void Movie(Boxes b, List<Track> tracks, DateTime created, bool big, KeyTrack? keys = null)
     {
         long stamp = Stamp(created);
         long longest = Math.Max(0, (long)(tracks.Max(t => t.Seconds) * MovieScale));
@@ -160,11 +160,15 @@ public static unsafe class Mp4Writer
                 if (!t.Video) firstSound = false;
                 TrackBox(b, t, i + 1, on, stamp, () => Index(b, t, big), edit: true);
             }
-            b.Box("udta", () => b.Full("meta", 0, 0, () =>
+            b.Box("udta", () =>
             {
-                b.Full("hdlr", 0, 0, () => b.U32(0).Tag("mdir").Tag("appl").Zero(9));
-                b.Box("ilst", () => b.Box("\u00a9too", () => b.Box("data", () => b.U32(1).U32(0).Text("Encore"))));
-            }));
+                b.Full("meta", 0, 0, () =>
+                {
+                    b.Full("hdlr", 0, 0, () => b.U32(0).Tag("mdir").Tag("appl").Zero(9));
+                    b.Box("ilst", () => b.Box("\u00a9too", () => b.Box("data", () => b.U32(1).U32(0).Text("Encore"))));
+                });
+                if (keys != null) b.Box(KeyTrack.Box, () => b.Bytes(keys.ToBytes()));
+            });
         });
     }
 

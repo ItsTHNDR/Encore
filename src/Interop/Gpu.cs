@@ -115,6 +115,9 @@ public sealed unsafe class Gpu : IDisposable
     public void CopyRegion(nint dst, nint src, uint srcSlice) =>
         ((delegate* unmanaged<nint, nint, uint, uint, uint, uint, nint, uint, nint, void>)Com.Vt(Context)[46])(Context, dst, 0, 0, 0, 0, src, srcSlice, 0);
 
+    /// <summary>Puts pixels from memory on a whole texture.</summary>
+    public void Write(nint texture, nint pixels, int stride) => ((delegate* unmanaged<nint, nint, uint, nint, nint, uint, uint, void>)Com.Vt(Context)[48])(Context, texture, 0, 0, pixels, (uint)stride, 0);
+
     public Mapped Map(nint texture)
     {
         Mapped m;

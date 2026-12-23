@@ -1,6 +1,7 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Encore.Capture;
+using Encore.Media;
 
 namespace Encore.Core;
 
@@ -30,6 +31,9 @@ public sealed class AppSettings
     public bool OneKey { get; set; } = true;
     public VideoChoice Others { get; set; } = new() { Fps = 30, Quality = Quality.Medium };
     public bool Cursor { get; set; } = true;
+    /// <summary>Clips of games show which keys and mouse buttons were pressed, in this corner unless it's moved in the editor.</summary>
+    public bool Overlay { get; set; }
+    public Corner OverlayCorner { get; set; } = Corner.BottomLeft;
 
     public bool Mic { get; set; } = true;
     public string? MicId { get; set; }

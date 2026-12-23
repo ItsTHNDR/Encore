@@ -20,10 +20,11 @@ public static class ClipBuilder
     /// <summary>
     /// Turns packets into the tracks of one or more files. More than one only if the picture's size changed in between,
     /// since a file can't change size halfway. soundTracks: which sound tracks to put in. end: the moment it was asked for.
+    /// Pieces are the stretches of real time that ended up in the file, and where each begins on its timeline.
     /// </summary>
-    public static List<(List<Track> Tracks, long Start, long End)> Build(Packet[] video, Packet[] sound, int[] soundTracks, long end)
+    public static List<(List<Track> Tracks, List<(long From, long To, long At)> Pieces)> Build(Packet[] video, Packet[] sound, int[] soundTracks, long end)
     {
-        var files = new List<(List<Track>, long, long)>();
+        var files = new List<(List<Track>, List<(long, long, long)>)>();
         for (int a = 0; a < video.Length;)
         {
             var format = video[a].Format!;
@@ -35,12 +36,11 @@ public static class ClipBuilder
         return files;
     }
 
-    static (List<Track>, long, long) One(ReadOnlySpan<Packet> video, Packet[] sound, int[] soundTracks, VideoFormat format, long end)
+    static (List<Track>, List<(long, long, long)>) One(ReadOnlySpan<Packet> video, Packet[] sound, int[] soundTracks, VideoFormat format, long end)
     {
         long one = Clock.Second / format.Fps;
         long Heard(long from, long to) { long n = 0; foreach (var s in sound) if (s.Track == soundTracks[0] && s.Time >= from && s.Time < to) n++; return n * Clock.FromSamples(Frame); }
         var v = Track.ForVideo(format);
-        // Stretches of real time that end up in the file, and where each lands on its timeline
         var pieces = new List<(long From, long To, long At)> { (video[0].Time, 0, 0) };
         long at = 0;
         for (int i = 0; i < video.Length; i++)
@@ -58,7 +58,8 @@ public static class ClipBuilder
 
         var tracks = new List<Track> { v };
         foreach (int t in soundTracks) tracks.Add(new SoundLine(AudioEngine.Names[t], pieces[0].From).AddAll(sound, t, pieces, at));
-        return (tracks, video[0].Time, pieces[^1].To);
+        tracks.RemoveAll(t => t.Unused);
+        return (tracks, pieces);
     }
 }
 
@@ -72,6 +73,7 @@ public sealed class SoundLine
     public SoundLine(string name, long start)
     {
         Track = Track.ForSound(name);
+        Track.Heard = false;
         Track.Skip = Mod(Clock.ToSamples(start), Frame);   // sound comes in fixed steps, so the first one usually begins a little early
     }
 
@@ -97,6 +99,10 @@ public sealed class SoundLine
     /// <summary>Packets needed to cover this much of the file's timeline.</summary>
     public int Needed(long duration) => (int)((Clock.ToSamples(duration) + Track.Skip + Frame - 1) / Frame);
 
+    /// <summary>Notes if this is the first packet with something on it.</summary>
+    public void Hear(ReadOnlySpan<byte> packet) { if (Track.Heard == false && !AacEncoder.Empty(packet)) Track.Heard = true; }
+    Action<nint>? look;
+
     /// <summary>Lays out a whole replay's worth of sound at once.</summary>
     public Track AddAll(Packet[] sound, int track, List<(long From, long To, long At)> pieces, long total)
     {
@@ -111,6 +117,7 @@ public sealed class SoundLine
             int gap = Fit(p.Time, piece.From, piece.At);
             if (gap < 0 || Track.Table.Count + gap >= need) continue;
             Silence(gap);
+            if (Track.Heard == false) p.Block.Read(p.Offset, Math.Min(4, p.Size), look ??= d => { unsafe { Hear(new((void*)d, 3)); } });
             Track.Add(new Sample { Where = p.Block, Offset = p.Offset, Size = p.Size, Duration = Frame, Key = true });
         }
         Silence(need - Track.Table.Count);

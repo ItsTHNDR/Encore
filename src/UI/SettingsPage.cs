@@ -118,6 +118,16 @@ sealed class SettingsPage : Canvas
         Switch(g, "discord", "Discord on its own track", "So you can turn your friends down or off in a clip later", s.Discord, (a, v) => a.Discord = v);
         y += S(28);
 
+        Section(g, "Keyboard and mouse", 0, S(RowHeight) * (s.Overlay ? 2 : 1));
+        Switch(g, "overlay", "Show what I press in clips of games", "Keys and mouse buttons, drawn on the clip. Encore only listens to them while a game is in front", s.Overlay, (a, v) => a.Overlay = v);
+        if (s.Overlay)
+        {
+            string[] corners = ["Top left", "Top right", "Bottom left", "Bottom right"];
+            int cw = SegmentsWidth(corners);
+            Segments(g, "corner", Row(g, "Where", "Move it or take it off later in the editor", cw), corners, (int)s.OverlayCorner, i => window.Link.Set(a => a.OverlayCorner = (Media.Corner)i));
+        }
+        y += S(28);
+
         Section(g, "Where clips go", 0, S(RowHeight) * (apart ? 5 : 2));
         var seg = new[] { "All together", "Separate" };
         int sw = SegmentsWidth(seg);

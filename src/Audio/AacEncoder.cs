@@ -21,6 +21,14 @@ public sealed unsafe class AacEncoder : IDisposable
     /// <summary>One packet of nothing.</summary>
     public static byte[] Silence => silence.Value;
 
+    /// <summary>
+    /// Is there nothing at all to hear in this packet? Its size doesn't tell, the encoder pads silence to the full
+    /// bitrate. But a packet says right at its start up to which frequency it goes, and for silence that's none.
+    /// </summary>
+    public static bool Empty(ReadOnlySpan<byte> packet) =>
+        packet.Length >= 3 && (packet[0] & 0xE1) == 0x21   // both sides together, which is how silence always looks
+        && ((packet[1] & 0x60) == 0x40 ? packet[1] & 0x0F : (packet[1] & 0x0F) << 2 | packet[2] >> 6) == 0;
+
     static readonly Guid Clsid = new("93af0c51-2275-45d2-a35b-f2ba21caed00"), Iid = new("bf94c121-5b05-4e6f-8000-ba598961414d");
 
     [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]

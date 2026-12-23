@@ -35,6 +35,8 @@ public abstract class Canvas : Control
     Rectangle view;
     int scroll, contentHeight, barFrom, barScroll;
     protected bool Moving { get; private set; }
+    /// <summary>Where the mouse was the last time it did something here.</summary>
+    protected Point Pointer { get; private set; }
 
     /// <summary>How much bigger than normal this monitor shows things.</summary>
     protected float K => this.Zoom();
@@ -50,6 +52,9 @@ public abstract class Canvas : Control
 
     /// <summary>Paints everything. Called whenever anything might have changed.</summary>
     protected abstract void Draw(Graphics g);
+
+    /// <summary>What covers the whole page for a while, if anything does.</summary>
+    protected virtual void DrawCover(Graphics g) { }
 
     protected virtual Color Back => Theme.Window;
 
@@ -72,12 +77,27 @@ public abstract class Canvas : Control
         if (Where(id) is not { } r) return false;
         var p = new Point(r.X + r.Width / 2, r.Y + r.Height / 2);
         MouseEventArgs At(Point q) => new(MouseButtons.Left, 1, q.X, q.Y, 0);
+        pretend = new(p.X + dx, p.Y + dy);
         OnMouseMove(At(p)); OnMouseDown(At(p));
         for (int i = 1; i <= 4 && (dx | dy) != 0; i++) OnMouseMove(At(new Point(p.X + dx * i / 4, p.Y + dy * i / 4)));
         OnMouseUp(At(new Point(p.X + dx, p.Y + dy)));
         return true;
     }
     public bool Press(string id) => DragBy(id, 0, 0);
+
+    /// <summary>Moves the mouse there.</summary>
+    public void Hover(string id) { if (Where(id) is { } r) { pretend = new(r.X + r.Width / 2, r.Y + r.Height / 2); OnMouseMove(new(MouseButtons.None, 0, pretend.Value.X, pretend.Value.Y, 0)); } }
+
+    /// <summary>Turns the wheel over a part of it.</summary>
+    public bool Roll(string id, int delta, float across = 0.5f, float down = 0.5f)
+    {
+        if (Where(id) is not { } r) return false;
+        pretend = new(r.X + (int)(r.Width * across), r.Y + (int)(r.Height * down));
+        OnMouseWheel(new(MouseButtons.None, 0, r.X + (int)(r.Width * across), r.Y + (int)(r.Height * down), delta));
+        return true;
+    }
+
+    public TextBox? Field => typing ?? question?.Box;
 #endif
 
     protected override void OnPaint(PaintEventArgs e)
@@ -103,13 +123,21 @@ public abstract class Canvas : Control
         Moving = false;
         view = default;
         Draw(g);
+        DrawCover(g);
         if (question != null) DrawQuestion(g);
         DrawSaid(g);
         if (!partly) foreach (var gone in eased.Keys.Except(easedNow).ToList()) eased.Remove(gone);
         if (Moving) { if (!frames.Enabled) frames.Start(); } else { frames.Stop(); lastFrame = 0; }
         // What's under the mouse may have moved
-        if (held == null && hot != null && IsHandleCreated && Visible) { var was = hot; Track(PointToClient(MousePosition)); if (was != hot) Invalidate(); }
+        if (held == null && hot != null && IsHandleCreated && Visible) { var was = hot; Track(Mouse); if (was != hot) Invalidate(); }
     }
+
+#if SELFTEST
+    Point? pretend;   // tests bring a mouse of their own
+    Point Mouse => pretend ?? PointToClient(MousePosition);
+#else
+    Point Mouse => PointToClient(MousePosition);
+#endif
 
     /// <summary>Whether this part has to be drawn again. Only worth asking for parts that cost something.</summary>
     protected bool Dirty(Rectangle r) => dirty.IntersectsWith(r);
@@ -159,6 +187,7 @@ public abstract class Canvas : Control
     protected override void OnMouseMove(MouseEventArgs e)
     {
         base.OnMouseMove(e);
+        Pointer = e.Location;
         if (barDrag != null) { ScrollTo(barScroll + (int)((e.Y - barFrom) * (long)Math.Max(1, contentHeight) / Math.Max(1, barHeight))); return; }
         if (held != null) { ById(held)?.Drag?.Invoke(e.Location); return; }
         var was = hot;
@@ -171,6 +200,7 @@ public abstract class Canvas : Control
     protected override void OnMouseDown(MouseEventArgs e)
     {
         base.OnMouseDown(e);
+        Pointer = e.Location;
         Focus();
         tip.Hide(this); tipTimer.Stop();
         Track(e.Location);
@@ -202,6 +232,7 @@ public abstract class Canvas : Control
     protected override void OnMouseWheel(MouseEventArgs e)
     {
         base.OnMouseWheel(e);
+        Pointer = e.Location;
         for (int i = spots.Count - 1; i >= 0; i--) if (spots[i].Wheel != null && spots[i].R.Contains(e.Location)) { spots[i].Wheel!(e.Delta); return; }
         ScrollTo(scroll - e.Delta * S(90) / 120);
     }
@@ -272,6 +303,40 @@ public abstract class Canvas : Control
     }
 
     protected bool Asking => question != null;
+
+    TextBox? typing;
+    protected bool Typing => typing != null;
+
+    /// <summary>Types over a piece of text right where it is. Enter takes it. Esc or going somewhere else leaves it as it was.</summary>
+    protected void TypeOver(Rectangle r, string value, Action<string> done)
+    {
+        StopTyping();
+        var box = new TextBox { Text = value, BorderStyle = BorderStyle.None, BackColor = Theme.Field, ForeColor = Theme.TextMain, Font = Theme.At(Theme.Strong, K) };
+        box.Bounds = new Rectangle(r.X + S(8), r.Y + (r.Height - box.PreferredHeight) / 2, r.Width - S(12), box.PreferredHeight);
+        box.KeyDown += (_, e) =>
+        {
+            if (e.KeyCode is not (Keys.Enter or Keys.Escape)) return;
+            e.SuppressKeyPress = true;
+            var t = box.Text.Trim();
+            StopTyping();
+            Focus();
+            if (e.KeyCode == Keys.Enter && t != "") done(t);
+        };
+        box.LostFocus += (_, _) => { if (typing == box) StopTyping(); };
+        typing = box;
+        Controls.Add(box);
+        box.Focus(); box.SelectAll();
+        Invalidate();
+    }
+
+    void StopTyping()
+    {
+        if (typing is not { } b) return;
+        typing = null;
+        Controls.Remove(b);
+        if (IsHandleCreated) BeginInvoke(b.Dispose); else b.Dispose();   // it may still be in the middle of telling us
+        Invalidate();
+    }
 
     void Unask() { if (question?.Box is { } b) { Controls.Remove(b); b.Dispose(); } question = null; Invalidate(); }
 

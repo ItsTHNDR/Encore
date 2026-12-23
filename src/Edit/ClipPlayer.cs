@@ -26,6 +26,7 @@ public sealed unsafe class ClipPlayer : IDisposable
     int turn;                 // goes up when the sound has to start over from somewhere else
     double? seek;
     Size view;
+    RECT? part;
     bool redraw;
 
     Bitmap? front, back;
@@ -37,11 +38,13 @@ public sealed unsafe class ClipPlayer : IDisposable
     public int Width => video.Width;
     public int Height => video.Height;
     public int Fps { get; }
-    /// <summary>The sound tracks with something of their own: Game, Discord, Mic. Or just the one there is.</summary>
+    /// <summary>The sound tracks with something to hear on them: Game, Discord, Mic. Or just the one there is.</summary>
     public List<Track> Sounds { get; }
     public Mp4Reader File => file;
     /// <summary>Volume by track name. Missing = 1.</summary>
     public readonly System.Collections.Concurrent.ConcurrentDictionary<string, double> Volume = new();
+    /// <summary>Comes on top of every track's own volume.</summary>
+    public volatile float Overall = 1;
     /// <summary>How loud the editor itself plays. Not saved into the clip.</summary>
     public volatile float Loudness = 1;
     /// <summary>Playing stays between these two.</summary>
@@ -54,10 +57,12 @@ public sealed unsafe class ClipPlayer : IDisposable
     public ClipPlayer(string path, Size size)
     {
         file = new Mp4Reader(path);
+        file.Listen();
         video = file.Tracks.FirstOrDefault(t => t.Video) ?? throw new InvalidDataException("There's no video in this file");
         var all = file.Tracks.Where(t => !t.Video).ToList();
         Sounds = all.Where(t => t.Name != AudioEngine.Names[AudioEngine.All]).ToList();
         if (Sounds.Count == 0) Sounds = all;
+        Sounds = [.. Sounds.Where(t => t.Heard != false)];
         Length = video.Seconds;
         To = Length;
         Fps = Exporter.Fps(video);
@@ -131,14 +136,23 @@ public sealed unsafe class ClipPlayer : IDisposable
         wake.Set();
     }
 
-    /// <summary>Draws the current picture. False if there's none yet.</summary>
-    public bool Paint(Graphics g, Rectangle r)
+    /// <summary>Shows only this part of the picture, scaled up to fill all of it. Null is everything.</summary>
+    public void Zoom(RECT? to)
+    {
+        lock (gate) { if (to == part) return; part = to; redraw = true; }
+        wake.Set();
+    }
+
+    double frontAt;
+
+    /// <summary>Draws the current picture. Returns the moment it's from, or null if there's none yet.</summary>
+    public double? Paint(Graphics g, Rectangle r)
     {
         lock (this)
         {
-            if (front == null) return false;
+            if (front == null) return null;
             if (front.Size == r.Size) g.DrawImageUnscaled(front, r.Location); else g.DrawImage(front, r);
-            return true;
+            return frontAt;
         }
     }
 
@@ -174,13 +188,13 @@ public sealed unsafe class ClipPlayer : IDisposable
         {
             void Present()
             {
-                Size s;
-                lock (gate) { s = view; redraw = false; }
+                Size s; RECT? only;
+                lock (gate) { s = view; only = part; redraw = false; }
                 if (!now.Ok) return;
                 if (maker == null || maker.Width != s.Width || maker.Height != s.Height) { maker?.Dispose(); maker = new BitmapMaker(gpu, s.Width, s.Height); }
                 if (back == null || back.Size != s) { back?.Dispose(); back = new Bitmap(s.Width, s.Height, System.Drawing.Imaging.PixelFormat.Format32bppRgb); }
-                maker.Into(back, now, d.Width, d.Height);
-                lock (this) (front, back) = (back, front);
+                maker.Into(back, now, d.Width, d.Height, only);
+                lock (this) { (front, back) = (back, front); frontAt = Math.Max(0, (now.Time - d.Units(video.Skip)) / 1e7); }
                 Shown++;
                 Changed?.Invoke();
             }
@@ -275,7 +289,7 @@ public sealed unsafe class ClipPlayer : IDisposable
                 float* d;
                 Com.Check(((delegate* unmanaged<nint, uint, float**, int>)Com.Vt(render)[3])(render, (uint)n, &d), "Speakers");
                 new Span<float>(d, n * 2).Clear();
-                foreach (var p in parts) p.Decoder.Read(d, n, (float)Volume.GetValueOrDefault(p.Track.Name, 1));
+                foreach (var p in parts) p.Decoder.Read(d, n, (float)Volume.GetValueOrDefault(p.Track.Name, 1) * Overall);
                 Sound.Limit(d, n, Sound.Peak(d, n * 2), ref limit);
                 float loud = Loudness;
                 if (loud != 1) for (int i = 0; i < n * 2; i++) d[i] *= loud;

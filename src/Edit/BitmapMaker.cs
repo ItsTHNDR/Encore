@@ -30,9 +30,10 @@ public sealed unsafe class BitmapMaker : IDisposable
         return b;
     }
 
-    public void Into(Bitmap b, in Picture p, int srcWidth, int srcHeight)
+    /// <summary>part: only this much of it, scaled up to fill everything.</summary>
+    public void Into(Bitmap b, in Picture p, int srcWidth, int srcHeight, RECT? part = null)
     {
-        scaler.Draw(p.Texture, p.Slice, srcWidth, srcHeight, target);
+        scaler.Draw(p.Texture, p.Slice, srcWidth, srcHeight, target, part, part != null);
         gpu.Copy(staging, target);
         var m = gpu.Map(staging, timer);
         try
