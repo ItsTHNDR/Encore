@@ -273,42 +273,24 @@ public sealed unsafe class ClipPlayer : IDisposable
     void Speak(double from, int mine)
     {
         var parts = Sounds.Where(AacDecoder.Works).Select(t => (Track: t, Decoder: new AacDecoder(t))).ToList();
-        nint client = 0, render = 0;
         try
         {
-            uint size;
-            (client, render, size) = Wasapi.OpenSpeakers();
+            using var speakers = new Speakers();
             foreach (var p in parts) p.Decoder.Seek((long)(from * AacEncoder.Rate) + p.Track.Skip);
             float limit = 1;
-            void Fill()
+            void Fill(float* d, int n)
             {
-                uint queued;
-                Com.Check(((delegate* unmanaged<nint, uint*, int>)Com.Vt(client)[6])(client, &queued), "Speakers");
-                int n = (int)(size - queued);
-                if (n < 240) return;
-                float* d;
-                Com.Check(((delegate* unmanaged<nint, uint, float**, int>)Com.Vt(render)[3])(render, (uint)n, &d), "Speakers");
-                new Span<float>(d, n * 2).Clear();
                 foreach (var p in parts) p.Decoder.Read(d, n, (float)Volume.GetValueOrDefault(p.Track.Name, 1) * Overall);
                 Sound.Limit(d, n, Sound.Peak(d, n * 2), ref limit);
                 float loud = Loudness;
                 if (loud != 1) for (int i = 0; i < n * 2; i++) d[i] *= loud;
-                Com.Check(((delegate* unmanaged<nint, uint, uint, int>)Com.Vt(render)[4])(render, (uint)n, 0), "Speakers");
             }
-            Fill();
+            speakers.Write(Fill);
             if (!Same(mine)) return;
-            Com.Check(((delegate* unmanaged<nint, int>)Com.Vt(client)[10])(client), "Speakers start");
-            long late;
-            if (((delegate* unmanaged<nint, long*, int>)Com.Vt(client)[5])(client, &late) < 0) late = 0;
-            Begin(mine, Clock.Now + Math.Clamp(late, 0, 1_000_000));
-            while (!closing && Same(mine)) { soundWake.WaitOne(10); Fill(); }
-            ((delegate* unmanaged<nint, int>)Com.Vt(client)[11])(client);
+            Begin(mine, Clock.Now + speakers.Start());
+            while (!closing && Same(mine)) { soundWake.WaitOne(10); speakers.Write(Fill); }
         }
-        finally
-        {
-            Com.Release(ref render); Com.Release(ref client);
-            foreach (var p in parts) p.Decoder.Dispose();
-        }
+        finally { foreach (var p in parts) p.Decoder.Dispose(); }
     }
 
     public void Dispose()

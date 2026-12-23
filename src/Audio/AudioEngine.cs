@@ -5,7 +5,7 @@ using Encore.Interop;
 
 namespace Encore.Audio;
 
-public sealed record AudioSettings(bool Discord = true, bool Mic = true, string? MicId = null, float MicGain = 1, float GameGain = 1, float DiscordGain = 1);
+public sealed record AudioSettings(bool Discord = true, bool Mic = true, string? MicId = null, float MicGain = 1, float GameGain = 1, float DiscordGain = 1, bool CleanMic = false);
 
 /// <summary>
 /// Listens to every program that makes sound, plus the microphone, and turns it into four sound tracks: everything
@@ -35,6 +35,7 @@ public sealed unsafe class AudioEngine : IDisposable
         public bool Started;
         public volatile bool Dead;
         public AudioStream.Packet Write = null!;
+        public NoiseCleaner? Cleaner;
     }
 
     // Programs that take sound from other programs and play it again. Listening to them too would double everything.
@@ -191,7 +192,7 @@ public sealed unsafe class AudioEngine : IDisposable
         else if (s.Mic)
         {
             // The chosen mic, or the Windows default while it's unplugged
-            want = s.MicId != null && Wasapi.Microphones().Any(m => m.Id == s.MicId) ? s.MicId : Wasapi.DefaultMicrophoneId();
+            want = Wasapi.Pick(s.MicId);
             if (want == null) MicProblem = "No microphone found";
         }
         else { MicProblem = null; MicName = null; }
@@ -219,8 +220,20 @@ public sealed unsafe class AudioEngine : IDisposable
     Source Make(AudioStream stream, int track, string name, uint pid)
     {
         var s = new Source { Stream = stream, Track = track, Name = name, Pid = pid };
-        s.Write = (d, n, time, gap) => Place(s, d, n, time, gap);
+        s.Write = track == Mic ? (d, n, time, gap) => Voice(s, d, n, time, gap) : (d, n, time, gap) => Place(s, d, n, time, gap);
         return s;
+    }
+
+    /// <summary>The mic can have the noise taken out before it goes anywhere.</summary>
+    void Voice(Source s, float* data, int n, long time, bool gap)
+    {
+        if (settings.CleanMic) (s.Cleaner ??= new((d, k, t, g) => Place(s, d, k, t, g))).Push(data, n, time, gap);
+        else
+        {
+            s.Cleaner?.Flush();   // just switched off, and it still has a bit
+            s.Cleaner = null;
+            Place(s, data, n, time, gap);
+        }
     }
 
     void Swap(List<Source> keep, List<Source> drop)
@@ -249,9 +262,9 @@ public sealed unsafe class AudioEngine : IDisposable
                     {
                         if (s.Dead) continue;
                         try { s.Stream.Read(s.Write); }
-                        catch (NativeError e) { s.Dead = true; Log.Write($"Lost {s.Name} ({e.Code:X8}), reconnecting"); wake.Set(); }
+                        catch (NativeError e) { s.Dead = true; s.Cleaner?.Flush(); s.Cleaner = null; Log.Write($"Lost {s.Name} ({e.Code:X8}), reconnecting"); wake.Set(); }
                     }
-                long ready = Clock.ToSamples(Clock.Now) - Latency;
+                long ready = Clock.ToSamples(Clock.Now) - Latency - (sources.Any(s => s.Cleaner != null) ? NoiseCleaner.Delay : 0);
                 if (ready - next * Frame > Rate * 3)   // the PC slept, or froze: don't try to catch up
                 {
                     for (int i = 1; i < Tracks; i++) new Span<float>(rings[i], Ring * 2).Clear();

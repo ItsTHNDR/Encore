@@ -103,9 +103,20 @@ public static unsafe class Wasapi
         finally { Com.Release(ref d); Com.Release(ref e); }
     }
 
+    /// <summary>The microphone the user chose, or the one Windows uses while that isn't plugged in. Null when there's none at all.</summary>
+    public static string? Pick(string? chosen) => chosen != null && Microphones().Any(m => m.Id == chosen) ? chosen : DefaultMicrophoneId();
+
+#if SELFTEST
+    /// <summary>Tests bring a microphone of their own.</summary>
+    public static Func<AudioStream>? FakeMicrophone;
+#endif
+
     /// <summary>Opens a microphone. The caller owns the stream.</summary>
     public static AudioStream OpenMicrophone(string id)
     {
+#if SELFTEST
+        if (FakeMicrophone != null) return FakeMicrophone();
+#endif
         var e = Enumerator();
         nint d = 0, c = 0;
         try
@@ -185,8 +196,8 @@ public static unsafe class Wasapi
         catch { Com.Release(ref capture); Com.Release(ref client); throw; }
     }
 
-    /// <summary>Opens the default speakers for the clip player. Returns (client, render client, buffer size in frames).</summary>
-    public static (nint Client, nint Render, uint Frames) OpenSpeakers()
+    /// <summary>Returns (client, render client, buffer size in frames).</summary>
+    internal static (nint Client, nint Render, uint Frames) OpenSpeakers()
     {
         var e = Enumerator();
         nint d = 0, c = 0, r = 0;
@@ -203,6 +214,54 @@ public static unsafe class Wasapi
         }
         catch { Com.Release(ref r); Com.Release(ref c); throw; }
         finally { Com.Release(ref d); Com.Release(ref e); }
+    }
+}
+
+/// <summary>The speakers or headset Windows uses by default, in 48 kHz stereo.</summary>
+public sealed unsafe class Speakers : IDisposable
+{
+    public delegate void Fill(float* data, int frames);
+
+    nint client, render;
+    readonly uint size;
+
+    public Speakers() => (client, render, size) = Wasapi.OpenSpeakers();
+
+    /// <summary>Frames that are still waiting to be heard.</summary>
+    public int Waiting
+    {
+        get
+        {
+            uint n;
+            Com.Check(((delegate* unmanaged<nint, uint*, int>)Com.Vt(client)[6])(client, &n), "Speakers");
+            return (int)n;
+        }
+    }
+
+    /// <summary>Fills up the room there is. It's silent before use puts something in.</summary>
+    public void Write(Fill use)
+    {
+        int n = (int)size - Waiting;
+        if (n < 240) return;
+        float* d;
+        Com.Check(((delegate* unmanaged<nint, uint, float**, int>)Com.Vt(render)[3])(render, (uint)n, &d), "Speakers");
+        new Span<float>(d, n * 2).Clear();
+        use(d, n);
+        Com.Check(((delegate* unmanaged<nint, uint, uint, int>)Com.Vt(render)[4])(render, (uint)n, 0), "Speakers");
+    }
+
+    /// <summary>Starts playing. Returns how long it takes until the first bit is heard.</summary>
+    public long Start()
+    {
+        Com.Check(((delegate* unmanaged<nint, int>)Com.Vt(client)[10])(client), "Speakers start");
+        long late;
+        return ((delegate* unmanaged<nint, long*, int>)Com.Vt(client)[5])(client, &late) < 0 ? 0 : Math.Clamp(late, 0, 1_000_000);
+    }
+
+    public void Dispose()
+    {
+        if (client != 0) ((delegate* unmanaged<nint, int>)Com.Vt(client)[11])(client);
+        Com.Release(ref render); Com.Release(ref client);
     }
 }
 

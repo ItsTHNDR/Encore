@@ -40,6 +40,8 @@ public sealed class AppSettings
     public bool MicMuted { get; set; }
     /// <summary>1 is unchanged, 2 is twice as loud.</summary>
     public double MicVolume { get; set; } = 1;
+    /// <summary>Takes the noise out of the mic. Clips only get the clean voice, the original isn't kept.</summary>
+    public bool CleanMic { get; set; }
     public bool Discord { get; set; } = true;
 
     /// <summary>Where clips go. The other three are only set when that kind has a place of its own.</summary>
@@ -109,5 +111,5 @@ public sealed class AppSettings
 
     public AppSettings Copy() => JsonSerializer.Deserialize<AppSettings>(JsonSerializer.Serialize(this, Json), Json)!;
 
-    public Audio.AudioSettings ForAudio() => new(Discord, Mic, MicId, (float)MicVolume);
+    public Audio.AudioSettings ForAudio() => new(Discord, Mic, MicId, (float)MicVolume, CleanMic: CleanMic);
 }

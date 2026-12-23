@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Globalization;
 using Encore.App;
+using Encore.Audio;
 using Encore.Capture;
 using Encore.Core;
 using Encore.Edit;
@@ -17,6 +18,13 @@ sealed class SettingsPage : Canvas
     string? defaultMic;
     bool apart, blocked, hevcPlays = true;
 
+    readonly MicTest test = new();
+#if SELFTEST
+    public MicTest Mic => test;
+#endif
+    readonly System.Windows.Forms.Timer ticking = new() { Interval = 40 };
+    Rectangle testing;
+
     /// <summary>The mic's level is on screen.</summary>
     public bool Listening { get; private set; }
 
@@ -24,6 +32,23 @@ sealed class SettingsPage : Canvas
     {
         window = w;
         apart = Apart(w.Link.Settings);
+        ticking.Tick += (_, _) =>
+        {
+            if (!test.Recording && !test.Playing) ticking.Stop();
+            Invalidate(testing);
+        };
+    }
+
+    protected override void OnVisibleChanged(EventArgs e)
+    {
+        base.OnVisibleChanged(e);
+        if (!Visible) test.Dispose();
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing) { test.Dispose(); ticking.Dispose(); }
+        base.Dispose(disposing);
     }
 
     static bool Apart(AppSettings s) => (s.ReplayFolder ?? s.RecordingFolder ?? s.ScreenshotFolder) != null;
@@ -97,14 +122,15 @@ sealed class SettingsPage : Canvas
         if (filmed) Video(g, "other", s.Others, others.FirstOrDefault(), a => a.Others);
         y += S(28);
 
-        Section(g, "Sound", 0, S(RowHeight) * (s.Mic ? 4 : 2));
+        Section(g, "Sound", 0, S(RowHeight) * (s.Mic ? 6 : 2));
         Switch(g, "mic", "Microphone", "On a track of its own, so it can be muted or turned up later", s.Mic, (a, v) => a.Mic = v);
         if (s.Mic)
         {
             var name = s.MicId == null ? $"Windows' default{(defaultMic != null ? $" ({defaultMic})" : "")}" : mics.FirstOrDefault(m => m.Id == s.MicId)?.Name ?? "Not plugged in";
             var problem = window.Link.Status.MicProblem;
             Choice(g, "mic-which", Row(g, "Which one", problem ?? "Follows along when you plug in another one", S(320), problem != null ? Theme.Warning : null), name, () =>
-                mics.Select(m => (m.Name, s.MicId == m.Id, (Action)(() => window.Link.Set(a => a.MicId = m.Id)))).Prepend(($"Windows' default{(defaultMic != null ? $" ({defaultMic})" : "")}", s.MicId == null, () => window.Link.Set(a => a.MicId = null))));
+                mics.Select(m => (m.Name, s.MicId == m.Id, (Action)(() => Use(m.Id)))).Prepend(($"Windows' default{(defaultMic != null ? $" ({defaultMic})" : "")}", s.MicId == null, () => Use(null))));
+            void Use(string? id) { test.Dispose(); window.Link.Set(a => a.MicId = id); }
             var r = Row(g, "Mic volume", "How loud you are in clips. The bar below should stay out of the yellow", S(320));
             Slider(g, "mic-volume", new Rectangle(r.X, r.Y - S(4), S(262), S(28)), s.MicVolume / 3, v => { var m = Math.Round(v * 30) / 10; window.Link.Set(a => a.MicVolume = Math.Abs(m - 1) < 0.11 ? 1 : m); }, mark: 1 / 3.0);
             Write(g, $"{s.MicVolume * 100:0}%", Theme.SmallStrong, Theme.TextMain, new Rectangle(r.Right - S(56), r.Y - S(4), S(56), S(28)), Theme.Right);
@@ -113,6 +139,8 @@ sealed class SettingsPage : Canvas
             Theme.Fill(g, Theme.Track, bar, S(2));
             if (l > 0.01f) Theme.Fill(g, l > 0.92f ? Theme.Warning : Theme.Good, bar with { Width = Math.Max(S(4), bar.Width * l) }, S(2));
             Listening = ScrollView.IntersectsWith(Rectangle.Round(bar));
+            Switch(g, "clean", "Noise suppression", "Takes out fans and hiss, and key clicks while you're not talking", s.CleanMic, (a, v) => a.CleanMic = v);
+            Test(g, s);
         }
         else Listening = false;
         Switch(g, "discord", "Discord on its own track", "So you can turn your friends down or off in a clip later", s.Discord, (a, v) => a.Discord = v);
@@ -170,6 +198,46 @@ sealed class SettingsPage : Canvas
         Button(g, "quit", new Rectangle(bx -= ButtonWidth("Quit Encore"), y, ButtonWidth("Quit Encore"), S(34)), "Quit Encore", () => Ask("Quit Encore?", "Instant Replay stops until you start Encore again.", ("Cancel", Encore.UI.Look.Normal, null), ("Quit", Encore.UI.Look.Red, window.Quit)), Encore.UI.Look.Quiet, enabled: window.Link.Alive);
         Button(g, "log", new Rectangle(bx -= ButtonWidth("Open the log") + S(6), y, ButtonWidth("Open the log"), S(34)), "Open the log", () => ClipCanvas.Start(Paths.LogFile), Encore.UI.Look.Quiet);
         EndScroll(g, y + S(60));
+    }
+
+    /// <summary>Five seconds of the mic, played back right away. With and without the noise to compare.</summary>
+    void Test(Graphics g, AppSettings s)
+    {
+        test.Volume = (float)s.MicVolume;
+        void Do(Action a) { a(); ticking.Start(); Invalidate(); }
+        void Record() => Do(() => test.Record(s.MicId, () => window.Link.Settings.CleanMic));
+        int start = ButtonWidth("Start", Glyphs.Mic), stop = ButtonWidth("Stop", Glyphs.Stop), without = ButtonWidth("Without", Glyphs.Play), with = ButtonWidth("With", Glyphs.Play), again = S(36), gap = S(6), level = S(150);
+        var about = test switch
+        {
+            { Problem: { } p } => p,
+            { Recording: true } => $"Say something... {Math.Ceiling(MicTest.Seconds * (1 - test.Part)):0}",
+            { Playing: true } => test.Cleaned ? "This is with noise suppression" : "This is without noise suppression",
+            { Ready: true } => "Compare how you sound with and without noise suppression",
+            _ => $"Talk for {MicTest.Seconds} seconds, then hear how you sound in clips. It's never saved",
+        };
+        testing = new Rectangle(x, y, width, S(RowHeight));
+        var r = Row(g, "Mic test", about, test.Recording ? level + S(16) + stop : test.Ready ? without + with + again + gap * 2 : start, test.Problem != null ? Theme.Warning : test.Recording || test.Playing ? Theme.Accent : null);
+        r = new Rectangle(r.X, r.Y + S(1), r.Width, S(34));
+        if (test.Recording)
+        {
+            float l = HomePage.Level(test.Level);
+            var bar = new RectangleF(r.X, r.Y + r.Height / 2 - S(3), level, S(6));
+            Theme.Fill(g, Theme.Track, bar, S(3));
+            if (l > 0.01f) Theme.Fill(g, l > 0.92f ? Theme.Warning : Theme.Good, bar with { Width = Math.Max(S(6), level * l) }, S(3));
+            Button(g, "mic-stop", new Rectangle(r.Right - stop, r.Y, stop, r.Height), "Stop", () => Do(test.Stop), glyph: Glyphs.Stop);
+        }
+        else if (test.Ready)
+        {
+            void Version(string id, string name, bool cleaned, int at, int w)
+            {
+                bool me = test.Playing && test.Cleaned == cleaned;
+                Button(g, id, new Rectangle(at, r.Y, w, r.Height), name, () => Do(() => { if (me) test.Stop(); else test.Play(cleaned); }), me ? Encore.UI.Look.Primary : Encore.UI.Look.Normal, me ? Glyphs.Stop : Glyphs.Play);
+            }
+            Version("mic-without", "Without", false, r.X, without);
+            Version("mic-with", "With", true, r.X + without + gap, with);
+            Button(g, "mic-again", new Rectangle(r.Right - again, r.Y, again, r.Height), "", Record, Encore.UI.Look.Quiet, Glyphs.Refresh, tip: "Record again");
+        }
+        else Button(g, "mic-test", new Rectangle(r.X, r.Y, start, r.Height), "Start", Record, glyph: Glyphs.Mic);
     }
 
     string updates = "";
