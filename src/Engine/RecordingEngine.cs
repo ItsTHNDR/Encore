@@ -391,7 +391,7 @@ public sealed class RecordingEngine : IDisposable
         var nothing = Task.FromResult(new List<string>());
         if (!settings.ReplayOn) { Tell(new(NoticeKind.Problem, "Instant Replay is off", "Turn it on in Encore first")); return nothing; }
         if (to - (side ? Interlocked.Exchange(ref lastSideSave, to) : Interlocked.Exchange(ref lastSave, to)) < Clock.Second) return nothing;   // key bounced
-        if (side && !channels.Any(c => !c.Main))
+        if (side && !(Kept(false) && channels.Any(c => !c.Main)))   // it may be filmed for a recording, but that isn't kept here
         {
             if (!SecondMonitor) NoSecondMonitor();
             else Tell(new(NoticeKind.Problem, "Your second monitor isn't kept", "Turn on \"Record my other monitors too\" in Settings"));
