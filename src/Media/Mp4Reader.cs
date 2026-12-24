@@ -211,7 +211,8 @@ public sealed class Mp4Reader : IDisposable
         t.Video = handler == "vide";
         if (t.Name == "") t.Name = handlerName;
         if (!t.Video) t.Width = t.Height = 0;
-        if (t.Video && t.Entry.Length > 36 && t.Width == 0) { t.Width = U16(t.Entry, 32); t.Height = U16(t.Entry, 34); }
+        // The size of the picture itself. The one of the track is how big it should look, and that's something else if the pixels aren't square.
+        if (t.Video && t.Entry.Length > 36 && U16(t.Entry, 32) is > 0 and var w && U16(t.Entry, 34) is > 0 and var h) (t.Width, t.Height) = (w, h);
 
         if (samples && stsz.To > 0) Samples(b, t, stts, ctts, stss, stsc, stsz, stco, co64);
         else if (stts.To > 0)
