@@ -26,10 +26,11 @@ static class Program
 #if SELFTEST   // only on the PC Encore is made on
             case "--dev": return Dev.Run(args[1..]);
 #endif
+            case { } other when other.StartsWith("--"): return 1;   // nothing this version knows, and no reason to take over from the Encore that runs
         }
 
         // Opened by hand: make sure it's running, and that it's this one, then show the window
-        if (Ipc.EngineRuns() && Ipc.TakeOver() is { } other) { Process.Start(new ProcessStartInfo(other, ["--ui"]) { UseShellExecute = false })?.Dispose(); return 0; }
+        if (Ipc.EngineRuns() && Ipc.TakeOver() is { } running) { Process.Start(new ProcessStartInfo(running, ["--ui"]) { UseShellExecute = false })?.Dispose(); return 0; }
         if (!Ipc.EngineRuns()) Process.Start(new ProcessStartInfo(Environment.ProcessPath!, ["--engine"]) { UseShellExecute = false })?.Dispose();
         return UI.MainWindow.Run();
     }
