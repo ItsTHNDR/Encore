@@ -3,7 +3,7 @@ using System.Drawing.Imaging;
 
 namespace Encore.UI;
 
-/// <summary>The Encore logo: a play button inside a "do it again" arrow.</summary>
+/// <summary>The Encore logo: an E, and the bar in its middle is a play button.</summary>
 public static class Logo
 {
     public enum Look { Normal, Recording, Paused, Off }
@@ -18,23 +18,22 @@ public static class Logo
         using (var tile = Theme.Round(r, s * 0.24f))
         using (var b = new LinearGradientBrush(RectangleF.Inflate(r, 1, 1), look == Look.Off ? Color.FromArgb(120, 120, 130) : Top, look == Look.Off ? Color.FromArgb(80, 80, 90) : Bottom, 70f)) g.FillPath(b, tile);
 
-        // The arrow: most of a circle, open at the top right, with a head at the end
+        // Everything lies on whole pixels, or small ones get blurry. They're also a bit bolder
         bool tiny = s < 28;
-        float w = s * (tiny ? 0.105f : 0.085f), rad = s * 0.315f, cx = r.X + s * 0.5f, cy = r.Y + s * 0.515f;
-        const float start = -28, sweep = 290;
-        using (var pen = new Pen(Color.White, w) { StartCap = LineCap.Round, EndCap = LineCap.Flat }) g.DrawArc(pen, cx - rad, cy - rad, rad * 2, rad * 2, start, sweep);
-        double end = (start + sweep) * Math.PI / 180;
-        float ex = cx + rad * (float)Math.Cos(end), ey = cy + rad * (float)Math.Sin(end), h = s * (tiny ? 0.17f : 0.15f);
-        float tx = -(float)Math.Sin(end), ty = (float)Math.Cos(end), nx = (float)Math.Cos(end), ny = (float)Math.Sin(end);
+        float w = MathF.Round(s * (tiny ? 0.135f : 0.105f));
+        float left = MathF.Round(r.X + s * 0.275f), right = MathF.Round(r.X + s * 0.765f), top = MathF.Round(r.Y + s * (tiny ? 0.2f : 0.228f)), bottom = MathF.Round(r.Y + s * (tiny ? 0.8f : 0.772f));
+        using (var pen = new Pen(Color.White, w) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round })
+            g.DrawLines(pen, new PointF[] { new(right - w / 2, top + w / 2), new(left + w / 2, top + w / 2), new(left + w / 2, bottom - w / 2), new(right - w / 2, bottom - w / 2) });
+
+        // The play button in the middle, with soft corners
+        float soft = tiny ? 0 : s * 0.047f, high = tiny ? (bottom - top) / 2 - w - 1 : s * 0.094f, wide = tiny ? high * 1.9f : s * 0.164f;
+        float px = tiny ? left + w + 2 : r.X + s * 0.492f, py = (top + bottom) / 2;
+        using (var play = new GraphicsPath())
         using (var b = new SolidBrush(Color.White))
         {
-            g.FillPolygon(b, new PointF[] { new(ex + nx * h, ey + ny * h), new(ex - nx * h, ey - ny * h), new(ex + tx * h * 1.35f, ey + ty * h * 1.35f) });
-            float p = s * (tiny ? 0.15f : 0.135f);
-            using var play = new GraphicsPath();
-            play.AddPolygon(new PointF[] { new(cx - p * 0.72f, cy - p), new(cx + p * 1.08f, cy), new(cx - p * 0.72f, cy + p) });
+            play.AddPolygon(new PointF[] { new(px, py - high), new(px + wide, py), new(px, py + high) });
             g.FillPath(b, play);
-            using var soft = new Pen(Color.White, s * 0.035f) { LineJoin = LineJoin.Round };
-            g.DrawPath(soft, play);
+            if (soft > 0) using (var pen = new Pen(Color.White, soft) { LineJoin = LineJoin.Round }) g.DrawPath(pen, play);
         }
 
         if (look is Look.Recording or Look.Paused)

@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Globalization;
 using System.Net;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text.Json;
 using Encore.Core;
@@ -269,12 +270,15 @@ public static class Updates
         for (int i = 0; ; i++)
             try
             {
-                using var a = new FileStream(from, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
-                using var b = new FileStream(to, FileMode.Open, FileAccess.Write, FileShare.None);
-                if (b.Length < a.Length) b.SetLength(a.Length);   // if the drive is full, that comes out before anything is overwritten
-                a.CopyTo(b, 1 << 20);
-                b.SetLength(a.Length);
-                b.Flush(true);
+                using (var a = new FileStream(from, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete))
+                using (var b = new FileStream(to, FileMode.Open, FileAccess.Write, FileShare.None))
+                {
+                    if (b.Length < a.Length) b.SetLength(a.Length);   // if the drive is full, that comes out before anything is overwritten
+                    a.CopyTo(b, 1 << 20);
+                    b.SetLength(a.Length);
+                    b.Flush(true);
+                }
+                NewIcon(to);
                 return true;
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException)
@@ -282,6 +286,17 @@ public static class Updates
                 if (i == 100) { Log.Error("Updating", e); return false; }
                 Thread.Sleep(100);
             }
+    }
+
+    [DllImport("shell32.dll")] static extern void SHChangeNotify(int what, uint how, nint a, nint b);
+
+    /// <summary>The desktop goes on showing the icon it has once seen in a file, until it's told that things changed.</summary>
+    static void NewIcon(string file)
+    {
+        var path = Marshal.StringToHGlobalUni(file);
+        SHChangeNotify(0x2000, 0x3005, path, 0);     // this file has changed
+        SHChangeNotify(0x8000000, 0, 0, 0);          // and icons have to be looked up again
+        Marshal.FreeHGlobal(path);
     }
 
     static bool Open(string exe, bool window, string how)
