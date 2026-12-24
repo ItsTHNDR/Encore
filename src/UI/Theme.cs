@@ -33,7 +33,7 @@ public static class Theme
 {
     public static Palette Current { get; private set; } = null!;
     public static Color Window, Side, Card, CardHover, Line, Track, Field, Button, ButtonHover, ButtonDown, TextMain, Text2, Text3, Accent, AccentButton, AccentHover, AccentDown;
-    public static readonly Color Good = Hex("#2DB55D"), Warning = Hex("#FBB315"), Red = Hex("#F0444B"), RedHover = Hex("#FF5A60"), RedDown = Hex("#C9343B");
+    public static readonly Color Good = Hex("#2DB55D"), Warning = Hex("#FBB315"), Gold = Hex("#FFC83D"), Red = Hex("#F0444B"), RedHover = Hex("#FF5A60"), RedDown = Hex("#C9343B");
 
     static Theme() => Apply(Themes.All[0]);
 
@@ -109,10 +109,37 @@ public static class Theme
         g.DrawPath(pen, path);
     }
 
+    /// <summary>Four round corners like brackets around a picture: make it fill the screen. inward: and back again.</summary>
+    public static void Brackets(Graphics g, Color c, RectangleF r, bool inward)
+    {
+        float size = Math.Min(r.Width, r.Height), w = Math.Max(1.5f, size * 0.115f), half = (size - w) / 2, arm = size * 0.36f - w, round = size * 0.1f;
+        using var pen = new Pen(c, w) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round };
+        foreach (var (x, y) in new[] { (-1, -1), (1, -1), (1, 1), (-1, 1) })
+        {
+            // From the corner the arms go to the middle, or out of it
+            float at = inward ? half - arm : half, way = inward ? 1 : -1, cx = r.X + r.Width / 2 + x * at, cy = r.Y + r.Height / 2 + y * at;
+            PointF P(float along, float down) => new(cx + x * way * along, cy + y * way * down);
+            using var p = new GraphicsPath();
+            p.AddLine(P(arm, 0), P(round, 0));
+            p.AddBezier(P(round, 0), P(round * 0.45f, 0), P(0, round * 0.45f), P(0, round));
+            p.AddLine(P(0, round), P(0, arm));
+            g.DrawPath(pen, p);
+        }
+    }
+
     public const TextFormatFlags Left = TextFormatFlags.VerticalCenter, Center = TextFormatFlags.VerticalCenter | TextFormatFlags.HorizontalCenter, Right = TextFormatFlags.VerticalCenter | TextFormatFlags.Right;
 
     public static void Text(Graphics g, string s, Font f, Color c, Rectangle r, TextFormatFlags flags = Left) =>
         TextRenderer.DrawText(g, s, f, r, c, flags | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding);
+
+    /// <summary>A line of text on something see-through. The usual kind only works on solid ground.</summary>
+    public static void TextOnGlass(Graphics g, string s, Font f, Color c, RectangleF r, TextFormatFlags flags)
+    {
+        using var fmt = new StringFormat(StringFormat.GenericTypographic) { FormatFlags = StringFormatFlags.NoWrap | StringFormatFlags.NoClip, LineAlignment = StringAlignment.Center };
+        fmt.Alignment = (flags & TextFormatFlags.HorizontalCenter) != 0 ? StringAlignment.Center : (flags & TextFormatFlags.Right) != 0 ? StringAlignment.Far : StringAlignment.Near;
+        using var b = new SolidBrush(c);
+        g.DrawString(s, f, b, r, fmt);
+    }
 
     /// <summary>Text that may take several lines.</summary>
     public static void Paragraph(Graphics g, string s, Font f, Color c, Rectangle r) =>
@@ -145,5 +172,7 @@ public static class Glyphs
     public const string Home = "\uE80F", Clips = "\uE8B2", Keyboard = "\uE765", Settings = "\uE713", Replay = "\uE777", Record = "\uE7C8", Stop = "\uE71A", Pause = "\uE769", Play = "\uE768",
         Camera = "\uE722", Mic = "\uE720", MicOff = "\uF781", Folder = "\uE838", Delete = "\uE74D", Cut = "\uE8C6", Edit = "\uE70F", Back = "\uE72B", Close = "\uE8BB", Check = "\uE73E", Warning = "\uE7BA",
         Volume = "\uE767", Mute = "\uE74F", Crop = "\uE7A8", More = "\uE712", Down = "\uE70D", Search = "\uE721", Refresh = "\uE72C", Photo = "\uE8B9", Power = "\uE7E8", Monitor = "\uE7F4", Info = "\uE946",
-        Start = "\uE892", End = "\uE893", Copy = "\uE8C8", Save = "\uE74E", Rename = "\uE8AC", Shrink = "\uE73F", Left = "\uE76B", Right = "\uE76C", Undo = "\uE7A7", Video = "\uE714", Open = "\uE8A7", Bolt = "\uE945", Download = "\uE896";
+        Start = "\uE892", End = "\uE893", Copy = "\uE8C8", Save = "\uE74E", Rename = "\uE8AC", Shrink = "\uE73F", Left = "\uE76B", Right = "\uE76C", Undo = "\uE7A7", Video = "\uE714", Open = "\uE8A7", Bolt = "\uE945", Download = "\uE896", Star = "\uE734", StarFull = "\uE735";
+    /// <summary>These two aren't in the font, Encore draws them itself.</summary>
+    public const string Full = "[ ]", Unfull = "] [";
 }

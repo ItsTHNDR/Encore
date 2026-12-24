@@ -3,6 +3,8 @@ using System.Text.Json;
 using Encore.App;
 using Encore.Core;
 using Encore.Engine;
+using Encore.Interop;
+using static Encore.Interop.Win32;
 
 namespace Encore.UI;
 
@@ -25,6 +27,8 @@ public sealed class MainWindow : Form
         public int Height { get; set; }
         public bool Maximized { get; set; }
         public double Loudness { get; set; } = 1;
+        /// <summary>The clips page leaves out the ones with a star.</summary>
+        public bool HideFavorites { get; set; }
         /// <summary>Was told once that Encore goes on without the window.</summary>
         public bool KnowsTray { get; set; }
     }
@@ -47,6 +51,7 @@ public sealed class MainWindow : Form
     public bool InClip => shown is EditorPage;
     /// <summary>How loud clips play in here.</summary>
     public double Loudness { get => memory.Loudness; set => memory.Loudness = value; }
+    public bool HideFavorites { get => memory.HideFavorites; set { memory.HideFavorites = value; Remember(memory); } }
 
     /// <summary>Opens the window, or brings up the one that's already open.</summary>
     public static int Run()
@@ -111,6 +116,12 @@ public sealed class MainWindow : Form
         catch (Exception e) when (e is IOException or JsonException or UnauthorizedAccessException) { return new(); }
     }
 
+    static void Remember(Memory m)
+    {
+        try { Directory.CreateDirectory(Paths.Data); File.WriteAllText(MemoryFile, JsonSerializer.Serialize(m)); }
+        catch (Exception x) when (x is IOException or UnauthorizedAccessException) { Log.Error("Remembering the window", x); }
+    }
+
     protected override void OnHandleCreated(EventArgs e)
     {
         base.OnHandleCreated(e);
@@ -134,10 +145,12 @@ public sealed class MainWindow : Form
     {
         base.OnLayout(e);
         if (side == null || shown == null) return;   // still being built
-        int w = this.S(212);
-        side.Bounds = new Rectangle(0, 0, w, ClientSize.Height);
-        shown.Bounds = new Rectangle(w, 0, Math.Max(0, ClientSize.Width - w), ClientSize.Height);
+        if (!Full) side.Bounds = new Rectangle(0, 0, this.S(212), ClientSize.Height);
+        shown.Bounds = Room;
     }
+
+    /// <summary>Where the page goes: next to the strip on the left, or everywhere.</summary>
+    Rectangle Room => Full ? ClientRectangle : new Rectangle(side.Width, 0, Math.Max(0, ClientSize.Width - side.Width), ClientSize.Height);
 
     protected override void OnDpiChanged(DpiChangedEventArgs e) { base.OnDpiChanged(e); MinimumSize = new Size(this.S(980), this.S(660)); PerformLayout(); Invalidate(true); }
 
@@ -171,11 +184,12 @@ public sealed class MainWindow : Form
     void Show(Canvas next)
     {
         if (next == shown && next.Visible) return;
+        if (next is not EditorPage) FullScreen(false);
         var old = shown;
         shown = next;
         SuspendLayout();
         if (!Controls.Contains(next)) Controls.Add(next);
-        next.Bounds = new Rectangle(side.Width, 0, Math.Max(0, ClientSize.Width - side.Width), ClientSize.Height);
+        next.Bounds = Room;
         next.Visible = true;
         next.BringToFront();
         if (old != next) { old.Visible = false; if (old is EditorPage) { Controls.Remove(old); old.Dispose(); } }
@@ -221,7 +235,7 @@ public sealed class MainWindow : Form
     protected override void OnResize(EventArgs e)
     {
         base.OnResize(e);
-        if (WindowState != FormWindowState.Minimized) big = WindowState == FormWindowState.Maximized;
+        if (WindowState != FormWindowState.Minimized && !Full) big = WindowState == FormWindowState.Maximized;
         if (Link != null) Pace();
     }
     /// <summary>Maximized, or it was before it was minimized.</summary>
@@ -229,6 +243,90 @@ public sealed class MainWindow : Form
 
     bool Away => !Visible || WindowState == FormWindowState.Minimized;
     protected override void OnVisibleChanged(EventArgs e) { base.OnVisibleChanged(e); if (Link != null) Pace(); }
+
+    // ---- the whole monitor ----
+
+    /// <summary>A clip covers the whole monitor: no title bar, no taskbar, nothing next to it.</summary>
+    public bool Full { get; private set; }
+    WINDOWPLACEMENT before; RECT was, covered;   // how the window was, where, and on which monitor
+
+    public unsafe void FullScreen(bool on)
+    {
+        if (on == Full) return;
+        const int Style = -16;
+        const nint Frame = 0xC50000;   // Title, border, and the button that makes it big. If it's maximized it stays that, so Windows knows where it goes back to.
+        const uint Quietly = 0x20 | 0x4 | 0x10;   // another frame, but the same place in the stack, and the keyboard stays where it is
+        var now = new WINDOWPLACEMENT { Length = 44 };
+        Win32.GetWindowPlacement(Handle, &now);
+        var monitor = Whole(Win32.MonitorFromWindow(Handle, 2));
+        if (on) { (before, covered) = (now, monitor); Win32.GetWindowRect(Handle, out was); }
+        SuspendLayout();
+        Full = on;
+        side.Visible = !on;
+        nint style = Win32.GetWindowLongPtr(Handle, Style);
+        Win32.SetWindowLongPtr(Handle, Style, on ? style & ~Frame : style | Frame);
+        var to = on ? monitor : was;
+        if (now.Show == before.Show && monitor == covered) Win32.SetWindowPos(Handle, 0, to.Left, to.Top, to.Width, to.Height, Quietly);
+        else
+        {
+            // Something happened to it in the meantime, so Windows has to work out its place
+            const uint Maximized = 3, Minimized = 2;
+            var back = before;
+            if (now.Show == Minimized) (back.Show, back.Flags) = (7, before.Show == Maximized ? 2u : 0);   // it stays down there
+            else Win32.SetWindowLongPtr(Handle, Style, (style | Frame) & ~0x1000000);   // or it takes a maximized one to be where it belongs
+            Win32.SetWindowPlacement(Handle, &back);
+            Win32.SetWindowPos(Handle, 0, 0, 0, 0, 0, Quietly | 3);
+        }
+        ResumeLayout(true);
+        shown.Focus();
+        // Painted right away, so nobody sees it half done
+        shown.Update();
+        side.Update();
+        Taskbar(!on);
+    }
+
+    static RECT Whole(nint monitor)
+    {
+        var m = new MONITORINFOEX { Size = 104 };
+        Win32.GetMonitorInfoW(monitor, ref m);
+        return m.Monitor;
+    }
+
+    protected override unsafe void WndProc(ref Message m)
+    {
+        const int Changing = 0x46, OtherResolution = 0x7E;
+        if (m.Msg == Changing && Full)
+        {
+            // Whatever wants to move it (Win and the arrow keys, a taskbar that comes or goes), it goes on covering a monitor
+            var p = (WINDOWPOS*)m.LParam;
+            const uint SameSize = 1, SamePlace = 2;
+            if ((p->Flags & (SameSize | SamePlace)) != (SameSize | SamePlace) && p->X > -30_000)   // minimized ones are at -32000
+            {
+                Win32.GetWindowRect(Handle, out var now);
+                int x = (p->Flags & SamePlace) != 0 ? now.Left : p->X, y = (p->Flags & SamePlace) != 0 ? now.Top : p->Y;
+                RECT to = new() { Left = x, Top = y, Right = x + ((p->Flags & SameSize) != 0 ? now.Width : p->Width), Bottom = y + ((p->Flags & SameSize) != 0 ? now.Height : p->Height) };
+                to = Whole(Win32.MonitorFromRect(&to, 2));
+                (p->X, p->Y, p->Width, p->Height) = (to.Left, to.Top, to.Width, to.Height);
+                p->Flags &= ~(SameSize | SamePlace);
+            }
+        }
+        base.WndProc(ref m);
+        if (m.Msg == OtherResolution && Full && WindowState != FormWindowState.Minimized) Win32.SetWindowPos(Handle, 0, Left, Top, Width, Height, 0x14);   // see above
+    }
+
+    /// <summary>Has the taskbar stay behind this window for as long as it's in front.</summary>
+    unsafe void Taskbar(bool there)
+    {
+        nint t = 0;
+        try
+        {
+            t = Com.Create(new("56FDF344-FD6D-11D0-958A-006097C9A090"), new("602D4995-B13A-429B-A66E-1935E44F4317"), "Taskbar");
+            Com.Check(((delegate* unmanaged<nint, int>)Com.Vt(t)[3])(t), "HrInit");
+            Com.Check(((delegate* unmanaged<nint, nint, int, int>)Com.Vt(t)[8])(t, Handle, there ? 0 : 1), "MarkFullscreenWindow");
+        }
+        catch (NativeError e) { Log.Write($"Taskbar: {e.Message}"); }
+        finally { Com.Release(ref t); }
+    }
 
     // ---- into the tray and back ----
 
@@ -241,6 +339,7 @@ public sealed class MainWindow : Form
     void IntoTray()
     {
         if (shown is EditorPage { Player: { Playing: true } p }) p.Pause();
+        FullScreen(false);
         Hide();
         rest.Start();
         // The first time, it's worth saying that Encore goes on
@@ -264,10 +363,10 @@ public sealed class MainWindow : Form
         rest.Stop();
         Store.Scan();
         Show();
-        if (WindowState == FormWindowState.Minimized) Interop.Win32.ShowWindow(Handle, Quietly ? 4 : 9);   // as big as it was
+        if (WindowState == FormWindowState.Minimized) Win32.ShowWindow(Handle, Quietly ? 4 : 9);   // as big as it was
         if (Quietly) return;
         Activate();
-        Interop.Win32.SetForegroundWindow(Handle);
+        Win32.SetForegroundWindow(Handle);
     }
 
     protected override void OnFormClosing(FormClosingEventArgs e)
@@ -287,10 +386,10 @@ public sealed class MainWindow : Form
         }
         base.OnFormClosing(e);
         rest.Stop();
+        FullScreen(false);
         var b = WindowState == FormWindowState.Normal ? Bounds : RestoreBounds;
         (memory.X, memory.Y, memory.Width, memory.Height, memory.Maximized) = (b.X, b.Y, b.Width, b.Height, big);
-        try { Directory.CreateDirectory(Paths.Data); File.WriteAllText(MemoryFile, JsonSerializer.Serialize(memory)); }
-        catch (Exception x) when (x is IOException or UnauthorizedAccessException) { Log.Error("Remembering the window", x); }
+        Remember(memory);
         Hide();
         if (shown is EditorPage) shown.Dispose();
         Store.Dispose();

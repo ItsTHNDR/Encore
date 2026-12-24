@@ -26,14 +26,14 @@ public sealed unsafe class BitmapMaker : IDisposable
     public Bitmap Make(in Picture p, int srcWidth, int srcHeight)
     {
         var b = new Bitmap(Width, Height, PixelFormat.Format32bppRgb);
-        Into(b, p, srcWidth, srcHeight);
+        Into(b, p.Texture, p.Slice, srcWidth, srcHeight);
         return b;
     }
 
-    /// <summary>part: only this much of it, scaled up to fill everything.</summary>
-    public void Into(Bitmap b, in Picture p, int srcWidth, int srcHeight, RECT? part = null)
+    /// <summary>part, fill, over, place: like in Scaler.Draw.</summary>
+    public void Into(Bitmap b, nint texture, uint slice, int srcWidth, int srcHeight, RECT? part = null, bool fill = false, nint over = 0, RECT place = default)
     {
-        scaler.Draw(p.Texture, p.Slice, srcWidth, srcHeight, target, part, part != null);
+        scaler.Draw(texture, slice, srcWidth, srcHeight, target, part, fill, over, place);
         gpu.Copy(staging, target);
         var m = gpu.Map(staging, timer);
         try
@@ -44,6 +44,9 @@ public sealed unsafe class BitmapMaker : IDisposable
         }
         finally { gpu.Unmap(staging); }
     }
+
+    /// <summary>A texture that was laid on top is about to be destroyed.</summary>
+    public void Forget(nint texture) => scaler.Forget(texture);
 
     public void Dispose() { scaler.Dispose(); timer.Dispose(); Com.Release(ref target); Com.Release(ref staging); }
 }

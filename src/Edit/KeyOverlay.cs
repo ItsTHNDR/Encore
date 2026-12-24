@@ -1,6 +1,7 @@
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.Drawing.Text;
+using Encore.Interop;
 using Encore.Media;
 
 namespace Encore.Edit;
@@ -191,4 +192,33 @@ public sealed class KeyOverlay : IDisposable
     }
 
     public void Dispose() { foreach (var p in parts) { p.Shape.Dispose(); p.Label?.Dispose(); } body.Dispose(); made?.Dispose(); }
+}
+
+/// <summary>The keyboard and mouse as something the graphics card can lay on a picture. Only drawn again when something about it changes.</summary>
+sealed class KeySticker(Gpu gpu) : IDisposable
+{
+    readonly KeyOverlay art = new();
+    nint texture;
+    Size size;
+    ulong shown;
+
+    /// <summary>The texture with it, this big and with these keys down. letGo: the one from before is about to be destroyed.</summary>
+    public nint Show(Size s, ulong down, Action<nint>? letGo = null)
+    {
+        if (texture != 0 && s == size && down == shown) return texture;
+        if (s != size)
+        {
+            if (texture != 0) letGo?.Invoke(texture);
+            Com.Release(ref texture);
+            texture = gpu.CreateTexture(s.Width, s.Height, Dxgi.Bgra8, 0x20);
+            size = s;
+        }
+        var b = art.Picture(s, down);
+        var d = b.LockBits(new Rectangle(Point.Empty, s), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+        try { gpu.Write(texture, d.Scan0, d.Stride); } finally { b.UnlockBits(d); }
+        shown = down;
+        return texture;
+    }
+
+    public void Dispose() { Com.Release(ref texture); art.Dispose(); }
 }

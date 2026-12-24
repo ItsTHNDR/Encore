@@ -57,29 +57,45 @@ public static unsafe class Monitors
         return [.. list.OrderByDescending(m => m.Primary).ThenBy(m => m.Number)];
     }
 
+    /// <summary>How many times a second a monitor really refreshes: 59.95, not 60. 0 if Windows won't say.</summary>
+    public static double Rate(string device)
+    {
+        double hz = 0;
+        EachPath((d, path) => { var r = (uint*)(path + 48); if (d == device && r[1] != 0) hz = r[0] / (double)r[1]; });
+        return hz;
+    }
+
     static Dictionary<string, string> FriendlyNames()
     {
         var names = new Dictionary<string, string>();
+        EachPath((device, path) =>
+        {
+            var q = stackalloc byte[420];
+            new Span<byte>(q, 420).Clear();
+            *(int*)q = 2; *(int*)(q + 4) = 420; *(long*)(q + 8) = *(long*)(path + 20); *(uint*)(q + 16) = *(uint*)(path + 28);
+            if (DisplayConfigGetDeviceInfo(q) != 0) return;
+            var name = new string((char*)(q + 36));
+            if (name.Length > 0) names[device] = name;
+        });
+        return names;
+    }
+
+    /// <summary>What Windows knows about every connection to a monitor that's in use (a DISPLAYCONFIG_PATH_INFO).</summary>
+    static void EachPath(Action<string, nint> use)
+    {
         uint np, nm;
-        if (GetDisplayConfigBufferSizes(2, &np, &nm) != 0) return names;   // active paths only
+        if (GetDisplayConfigBufferSizes(2, &np, &nm) != 0) return;   // active paths only
         fixed (byte* p = new byte[np * 72], m = new byte[nm * 64])
         {
-            if (QueryDisplayConfig(2, &np, p, &nm, m, 0) != 0) return names;
-            var q = stackalloc byte[420];
+            if (QueryDisplayConfig(2, &np, p, &nm, m, 0) != 0) return;
+            var q = stackalloc byte[84];
             for (uint i = 0; i < np; i++)
             {
                 byte* path = p + i * 72;
-                new Span<byte>(q, 420).Clear();
+                new Span<byte>(q, 84).Clear();
                 *(int*)q = 1; *(int*)(q + 4) = 84; *(long*)(q + 8) = *(long*)path; *(uint*)(q + 16) = *(uint*)(path + 8);
-                if (DisplayConfigGetDeviceInfo(q) != 0) continue;
-                var device = new string((char*)(q + 20));
-                new Span<byte>(q, 420).Clear();
-                *(int*)q = 2; *(int*)(q + 4) = 420; *(long*)(q + 8) = *(long*)(path + 20); *(uint*)(q + 16) = *(uint*)(path + 28);
-                if (DisplayConfigGetDeviceInfo(q) != 0) continue;
-                var name = new string((char*)(q + 36));
-                if (name.Length > 0) names[device] = name;
+                if (DisplayConfigGetDeviceInfo(q) == 0) use(new string((char*)(q + 20)), (nint)path);
             }
         }
-        return names;
     }
 }

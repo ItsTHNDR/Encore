@@ -18,6 +18,12 @@ public abstract class ClipCanvas(MainWindow window, ClipStore store) : Canvas
     /// <summary>The page already says which day each clip is from.</summary>
     protected virtual bool ByDay => false;
 
+    /// <summary>The clips that are picked, by path, to do something with all of them. Null where that can't be done.</summary>
+    protected virtual HashSet<string>? Picked => null;
+
+    /// <summary>Picks a clip, or not anymore. through: and everything between it and the last one.</summary>
+    protected virtual void Pick(Clip c, bool through) { }
+
     /// <summary>Height of a card this wide.</summary>
     protected int CardHeight(int width) => width * 9 / 16 + S(62);
 
@@ -40,9 +46,14 @@ public abstract class ClipCanvas(MainWindow window, ClipStore store) : Canvas
     protected void ClipCard(Graphics g, Rectangle r, Clip c)
     {
         string id = "clip:" + c.Path;
-        float h = Ease(id + "~", Hot(id) || Hot(id + ":folder") || Hot(id + ":more"));
-        if (h > 0) DrawCard(g, r, c, h); else g.DrawImageUnscaled(Still(c, r.Size, g), r.Location);
-        Hit(id, r, () => Window.Open(c), menu: at => More(c, at));
+        float h = Ease(id + "~", Hot(id) || Hot(id + ":folder") || Hot(id + ":more") || Hot(id + ":star") || Hot(id + ":pick"));
+        if (h > 0) { DrawCard(g, r, c, h); Marks(g, r, c, Ease(id + ":star~", Hot(id + ":star")), Ease(id + ":pick~", Hot(id + ":pick"))); }
+        else g.DrawImageUnscaled(Still(c, r.Size, g), r.Location);
+        Hit(id, r, () =>
+        {
+            bool through = (ModifierKeys & Keys.Shift) != 0;
+            if (Picked != null && (through || (ModifierKeys & Keys.Control) != 0)) Pick(c, through); else Window.Open(c);
+        }, menu: at => More(c, at));
         CardButtons(g, r, c, drawn: h <= 0);
     }
 
@@ -52,6 +63,30 @@ public abstract class ClipCanvas(MainWindow window, ClipStore store) : Canvas
         int y = r.Y + r.Width * 9 / 16 + S(14);
         Button(g, id + ":folder", new Rectangle(r.Right - S(76), y, S(34), S(34)), "", () => Reveal(c.Path), Look.Quiet, Glyphs.Folder, tip: "Open where it's saved", drawn: drawn);
         Button(g, id + ":more", new Rectangle(r.Right - S(42), y, S(34), S(34)), "", () => More(c, new Point(r.Right - S(42), y + S(36))), Look.Quiet, Glyphs.More, drawn: drawn);
+        bool star = Store.Favorites.Has(c.Path);
+        Hit(id + ":star", Rectangle.Inflate(StarRoom(r), S(4), S(4)), () => Star([c], !star), star ? "Remove from favorites" : "Add to favorites");
+        if (Picked is { } p) Hit(id + ":pick", Rectangle.Inflate(PickRoom(r), S(4), S(4)), () => Pick(c, (ModifierKeys & Keys.Shift) != 0), p.Contains(c.Path) ? "Deselect" : "Select");
+    }
+
+    Rectangle StarRoom(Rectangle card) => new(card.Right - S(37), card.Y + S(8), S(29), S(29));
+    Rectangle PickRoom(Rectangle card) => new(card.X + S(8), card.Y + S(8), S(29), S(29));
+
+    /// <summary>The star and the circle on a card's picture. star, pick: how much the mouse is on them.</summary>
+    void Marks(Graphics g, Rectangle r, Clip c, float star, float pick)
+    {
+        bool favorite = Store.Favorites.Has(c.Path);
+        var s = StarRoom(r);
+        using (var b = new SolidBrush(Color.FromArgb(150 + (int)(70 * star), 0, 0, 0))) g.FillEllipse(b, s);
+        Glyph(g, favorite ? Glyphs.StarFull : Glyphs.Star, favorite ? Theme.Gold : Theme.Mix(Color.FromArgb(225, 225, 230), Color.White, star), s);
+        if (Picked is not { } picked) return;
+        bool on = picked.Contains(c.Path);
+        var o = RectangleF.Inflate(PickRoom(r), -S(3), -S(3));
+        using (var b = new SolidBrush(on ? Theme.Mix(Theme.AccentButton, Theme.AccentHover, pick) : Color.FromArgb(110 + (int)(70 * pick), 0, 0, 0))) g.FillEllipse(b, o);
+        using (var ring = new Pen(Color.FromArgb(on || pick > 0.5f ? 255 : 220, 255, 255, 255), Math.Max(1.5f, 1.8f * K))) g.DrawEllipse(ring, o);
+        if (!on) return;
+        float x = o.X + o.Width / 2, y = o.Y + o.Height / 2;
+        using var tick = new Pen(Color.White, 2.2f * K) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round };
+        g.DrawLines(tick, new PointF[] { new(x - 4.8f * K, y + 0.4f * K), new(x - 1.4f * K, y + 3.8f * K), new(x + 5 * K, y - 3.4f * K) });
     }
 
     readonly Dictionary<string, (string Of, Bitmap Picture)> stills = [];
@@ -60,7 +95,7 @@ public abstract class ClipCanvas(MainWindow window, ClipStore store) : Canvas
     /// <summary>A card nobody points at, as a picture. Drawing dozens of them for every little thing that moves would be slow in a big window.</summary>
     Bitmap Still(Clip c, Size size, Graphics to)
     {
-        var of = $"{size} {K} {Theme.Current.Name} {DateTime.Today:d} {TitleOf(c)} {c.When} {c.Size} {c.Info?.Seconds} {c.Broken} {Store.Thumb(c)?.GetHashCode()}";
+        var of = $"{size} {K} {Theme.Current.Name} {DateTime.Today:d} {TitleOf(c)} {c.When} {c.Size} {c.Info?.Seconds} {c.Broken} {Store.Thumb(c)?.GetHashCode()} {Store.Favorites.Has(c.Path)} {Picked?.Contains(c.Path)}";
         if (stills.TryGetValue(c.Path, out var had))
         {
             if (had.Of == of) return had.Picture;
@@ -79,6 +114,7 @@ public abstract class ClipCanvas(MainWindow window, ClipStore store) : Canvas
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.PixelOffsetMode = PixelOffsetMode.HighQuality;
             DrawCard(g, r, c, 0);
+            Marks(g, r, c, 0, 0);
             int y = r.Width * 9 / 16 + S(14);
             Glyph(g, Glyphs.Folder, Theme.Text2, new Rectangle(r.Right - S(76), y, S(34), S(34)));
             Glyph(g, Glyphs.More, Theme.Text2, new Rectangle(r.Right - S(42), y, S(34), S(34)));
@@ -119,9 +155,6 @@ public abstract class ClipCanvas(MainWindow window, ClipStore store) : Canvas
             using (var b = new SolidBrush(Color.FromArgb((int)(210 * h), Theme.AccentButton))) g.FillEllipse(b, o);
             if (h > 0.5f) Glyph(g, c.Picture ? Glyphs.Open : Glyphs.Play, Color.White, Rectangle.Round(o));
         }
-        var tag = new Rectangle(p.X + S(8), p.Y + S(8), S(26), S(26));
-        Theme.Fill(g, Color.FromArgb(170, 0, 0, 0), tag, S(7));
-        Glyph(g, KindGlyph(c.Kind), Color.White, tag, Theme.IconsSmall);
         if (c.Info is { } info && info.Seconds > 0)
         {
             var text = Length(info.Seconds);
@@ -138,6 +171,7 @@ public abstract class ClipCanvas(MainWindow window, ClipStore store) : Canvas
         var full = $"{when} \u00b7 {Bytes(c.Size)}";
         int room = r.Width - S(20) - buttons;
         Write(g, WidthOf(full, Theme.Small) <= room ? full : when, Theme.Small, Theme.Text2, new Rectangle(x, y + S(21), room, S(20)));
+        if (Picked?.Contains(c.Path) == true) Theme.Outline(g, Theme.Accent, r, S(12), Math.Max(2, 2 * K));
     }
 
     static readonly Dictionary<Bitmap, Bitmap> cuts = [];
@@ -164,16 +198,43 @@ public abstract class ClipCanvas(MainWindow window, ClipStore store) : Canvas
         return cuts[t] = r;
     }
 
-    void More(Clip c, Point at) => OpenMenu(
-    [
-        (c.Picture ? "Open" : "Play and edit", false, () => Window.Open(c)),
-        ("Open in the default app", false, () => Start(c.Path)),
-        ("Show in folder", false, () => Reveal(c.Path)),
-        ("-", false, () => { }),
-        ("Copy", false, () => Copy(c)),
-        ("Rename", false, () => Rename(c)),
-        ("Delete", false, () => Delete(c)),
-    ], at);
+    void More(Clip c, Point at)
+    {
+        bool star = Store.Favorites.Has(c.Path);
+        if (Picked?.Contains(c.Path) == true && Picked.Count > 1)
+        {
+            var all = AllPicked;
+            star = all.All(x => Store.Favorites.Has(x.Path));
+            OpenMenu(
+            [
+                (star ? $"Remove {all.Count} from favorites" : $"Add {all.Count} to favorites", false, () => Star(all, !star)),
+                ($"Copy {all.Count}", false, () => Copy(all)),
+                ($"Delete {all.Count}", false, DeletePicked),
+                ("-", false, () => { }),
+                ("Deselect this one", false, () => Pick(c, false)),
+            ], at);
+            return;
+        }
+        OpenMenu(
+        [
+            (c.Picture ? "Open" : "Play and edit", false, () => Window.Open(c)),
+            ("Open in the default app", false, () => Start(c.Path)),
+            ("Show in folder", false, () => Reveal(c.Path)),
+            ("-", false, () => { }),
+            (star ? "Remove from favorites" : "Add to favorites", false, () => Star([c], !star)),
+            .. Picked is { } p ? new (string, bool, Action)[] { (p.Contains(c.Path) ? "Deselect" : "Select", false, () => Pick(c, false)) } : [],
+            ("-", false, () => { }),
+            ("Copy", false, () => Copy(c)),
+            ("Rename", false, () => Rename(c)),
+            ("Delete", false, () => Delete(c)),
+        ], at);
+    }
+
+    /// <summary>Everything that's picked, in the order of the page.</summary>
+    protected List<Clip> AllPicked => Picked is { } p ? [.. Store.Clips.Where(c => p.Contains(c.Path))] : [];
+
+    /// <summary>Gives clips a star, or takes it away.</summary>
+    protected virtual void Star(IReadOnlyCollection<Clip> clips, bool on) { Store.Favorites.Set(clips.Select(c => c.Path), on); Invalidate(); }
 
     // ---- what can be done with a clip ----
 
@@ -191,31 +252,55 @@ public abstract class ClipCanvas(MainWindow window, ClipStore store) : Canvas
     }
 
     /// <summary>Puts a clip on the clipboard, ready to paste into Discord. Screenshots also go as a picture.</summary>
-    protected void Copy(Clip c)
+    protected void Copy(Clip c) { if (ForOthers(c) is { } edit) CopyWith(c, edit); else CopyFile(c.Path, c.Picture); }
+
+    /// <summary>Several at once. The ones that have to be made first come one after the other.</summary>
+    protected async void Copy(List<Clip> clips)
+    {
+        if (clips.Count == 1) { Copy(clips[0]); return; }
+        var all = clips.Select(c => (Clip: c, Edit: ForOthers(c))).ToList();
+        int n = 0, of = all.Count(c => c.Edit != null);
+        if (of > 0) SweepCopies();
+        var files = new List<string>();
+        foreach (var (c, edit) in all)
+        {
+            if (edit == null) { files.Add(c.Path); continue; }
+            if (CopyOf(c) is not { } target || !await Make(of == 1 ? "Copying" : $"Copying, {++n} of {of}", c.Path, edit, target)) return;
+            files.Add(target);
+        }
+        CopyFiles(files);
+    }
+
+    /// <summary>Keyboard and mouse are a layer that only Encore shows, so they have to be drawn into the picture first. Null if there are none.</summary>
+    static Edit.Edit? ForOthers(Clip c)
     {
         var info = c.Info;
         try { if (!c.Picture) info ??= Mp4Reader.Info(c.Path); } catch (Exception e) when (e is IOException or InvalidDataException or UnauthorizedAccessException) { }
-        if (info?.Keys is { } corner) CopyWith(c, new Edit.Edit { Keys = KeyOverlay.Spot(corner, info.Width, info.Height) });
-        else CopyFile(c.Path, c.Picture);
+        return info?.Keys is { } corner ? new Edit.Edit { Keys = KeyOverlay.Spot(corner, info.Width, info.Height) } : null;
     }
 
 #if SELFTEST
     /// <summary>Gets what would be copied, so tests leave alone what's on the user's clipboard.</summary>
     public static Action<object>? Copied;
+    /// <summary>Gets what would go to the Recycle Bin.</summary>
+    public static Action<string[]>? Trashed;
 #endif
 
-    protected void CopyFile(string path, bool picture)
+    protected void CopyFile(string path, bool picture) => CopyFiles([path], picture);
+
+    /// <summary>picture: there's just one and it's a screenshot, so it goes as a picture too.</summary>
+    void CopyFiles(List<string> paths, bool picture = false)
     {
 #if SELFTEST
-        if (Copied != null) { Copied(path); return; }
+        if (Copied != null) { Copied(paths.Count == 1 ? paths[0] : paths); return; }
 #endif
         try
         {
             var d = new DataObject();
-            d.SetFileDropList([path]);
-            if (picture) { using var full = Image.FromFile(path); d.SetImage(new Bitmap(full)); }
+            d.SetFileDropList([.. paths]);
+            if (picture) { using var full = Image.FromFile(paths[0]); d.SetImage(new Bitmap(full)); }
             Clipboard.SetDataObject(d, true);
-            Window.Toast("Copied. Paste it wherever you want.");
+            Window.Toast(paths.Count == 1 ? "Copied. Paste it wherever you want." : $"Copied {paths.Count}. Paste them wherever you want.");
         }
         catch (Exception e) when (e is ExternalException or IOException or OutOfMemoryException) { Log.Error("Copying", e); Window.Toast("Couldn't copy that"); }
     }
@@ -281,10 +366,15 @@ public abstract class ClipCanvas(MainWindow window, ClipStore store) : Canvas
     protected async void CopyWith(Clip c, Edit.Edit edit)
     {
         SweepCopies();
+        if (CopyOf(c) is { } target && await Make("Copying", c.Path, edit, target)) CopyFile(target, false);
+    }
+
+    /// <summary>Where a file goes that's only made to be pasted. Null if that doesn't work, which it says by itself.</summary>
+    string? CopyOf(Clip c)
+    {
         var target = Path.Combine(Copies, $"{DateTime.Now:yyyyMMdd-HHmmss-fff}", c.Name + ".mp4");
-        try { Directory.CreateDirectory(Path.GetDirectoryName(target)!); }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { Log.Error("Copying", e); Window.Toast("Couldn't copy that"); return; }
-        if (await Make("Copying", c.Path, edit, target)) CopyFile(target, false);
+        try { Directory.CreateDirectory(Path.GetDirectoryName(target)!); return target; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { Log.Error("Copying", e); Window.Toast("Couldn't copy that"); return null; }
     }
 
     /// <summary>
@@ -310,6 +400,7 @@ public abstract class ClipCanvas(MainWindow window, ClipStore store) : Canvas
         {
             var to = Library.Free(Path.GetDirectoryName(c.Path)!, n, Path.GetExtension(c.Path));
             File.Move(c.Path, to);
+            if (Picked?.Remove(c.Path) == true) Picked.Add(to);
             Store.Renamed(c, to);
             after?.Invoke(to);
         }
@@ -323,6 +414,24 @@ public abstract class ClipCanvas(MainWindow window, ClipStore store) : Canvas
             if (!Trash(c.Path)) Window.Toast("Couldn't delete it. Is it open somewhere?");
             Store.Scan();
         }));
+
+    protected virtual void DeletePicked() => Delete(AllPicked);
+
+    /// <summary>Several at once. note: anything about them that's good to know first.</summary>
+    protected void Delete(List<Clip> clips, string note = "")
+    {
+        if (clips.Count == 0) return;
+        if (clips.Count == 1 && note == "") { Delete(clips[0]); return; }
+        int stars = clips.Count(c => Store.Favorites.Has(c.Path));
+        if (stars > 0) note = $" {(stars == clips.Count ? clips.Count == 1 ? "It's a favorite" : "All of them are favorites" : stars == 1 ? "One of them is a favorite" : $"{stars} of them are favorites")}.{note}";
+        Ask(clips.Count == 1 ? $"Delete this {KindName(clips[0].Kind).ToLowerInvariant()}?" : $"Delete these {clips.Count} clips?", $"{(clips.Count == 1 ? "It goes" : "They go")} to the Recycle Bin, so you can still get {(clips.Count == 1 ? "it" : "them")} back.{note}",
+            ("Cancel", Look.Normal, null), ("Delete", Look.Red, () =>
+            {
+                int left = Trash([.. clips.Select(c => c.Path)]);
+                Window.Toast(left == 0 ? clips.Count == 1 ? "It's in the Recycle Bin" : $"{clips.Count} clips are in the Recycle Bin" : $"Couldn't delete {left} of them. Are they open somewhere?");
+                Store.Scan();
+            }));
+    }
 
     /// <summary>An edit was saved. Says so, with what people usually want next.</summary>
     public void Saved(string path, string? note)
@@ -338,11 +447,19 @@ public abstract class ClipCanvas(MainWindow window, ClipStore store) : Canvas
     [DllImport("shell32.dll", CharSet = CharSet.Unicode)] static extern int SHFileOperationW(ref FileOp op);
 
     /// <summary>Moves a file to the Recycle Bin. Never deletes for good: a drive without one says no.</summary>
-    public static bool Trash(string path)
+    public static bool Trash(string path) => Trash([path]) == 0;
+
+    /// <summary>All in one go, so Explorer's undo brings all of them back. Says how many are still there.</summary>
+    static int Trash(string[] paths)
     {
-        var op = new FileOp { Do = 3, From = path + "\0\0", Flags = 0x40 | 0x10 | 0x400 | 0x4 | 0x4000 };   // undoable, no questions, no windows, but refuse if it can't be undone
+#if SELFTEST
+        if (Trashed != null) { Trashed(paths); return paths.Count(File.Exists); }
+#endif
+        var op = new FileOp { Do = 3, From = string.Join('\0', paths) + "\0\0", Flags = 0x40 | 0x10 | 0x400 | 0x4 | 0x4000 };   // undoable, no questions, no windows, but refuse if it can't be undone
         int r = SHFileOperationW(ref op);
-        if (r != 0 || op.Aborted != 0) Log.Write($"Recycle Bin said no ({r:X}) to {path}");
-        return !File.Exists(path);
+        var left = paths.Where(File.Exists).ToArray();
+        if (r != 0 || op.Aborted != 0) Log.Write($"Recycle Bin said no ({r:X}) to {left.Length} of {paths.Length}: {left.FirstOrDefault()}");
+        // It stops at the first one that doesn't work, the ones after it may still go
+        return paths.Length > 1 ? left.Count(p => !Trash(p)) : left.Length;
     }
 }

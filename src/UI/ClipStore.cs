@@ -48,6 +48,7 @@ public sealed class ClipStore : IDisposable
 #endif
     public const int ThumbWidth = 400, ThumbHeight = 225;
     public List<Clip> Clips { get; private set; } = [];
+    public Favorites Favorites { get; } = new();
     public bool Loaded { get; private set; }
     public event Action? Changed;
 
@@ -91,7 +92,8 @@ public sealed class ClipStore : IDisposable
 #endif
                     soon.Stop(); soon.Start();
                 }
-                w.Created += Look; w.Deleted += Look; w.Renamed += Look; w.Changed += Look;
+                w.Created += Look; w.Deleted += Look; w.Changed += Look;
+                w.Renamed += (o, e) => { Favorites.Moved(e.OldFullPath, e.FullPath); Look(o, e); };
                 w.Error += (_, _) => { if (closing) return; if (watchers.Remove(root, out var dead)) dead?.Dispose(); soon.Stop(); soon.Start(); };   // it's gone, or too much happened at once
                 w.EnableRaisingEvents = true;
             }
@@ -125,6 +127,7 @@ public sealed class ClipStore : IDisposable
         scanning = false;
         if (closing) return;
         Clips = found; Loaded = true;
+        Favorites.Follow(found);
         foreach (var c in found) if (c.Info == null && !c.Picture && !c.Broken) work.Add(() => Look(c));
         Changed?.Invoke();
         if (Watch(there) | again) { again = false; soon.Start(); }   // something may have come in between
@@ -133,6 +136,8 @@ public sealed class ClipStore : IDisposable
     /// <summary>A clip got a new name. Shows it right away instead of after the next look.</summary>
     public void Renamed(Clip c, string path)
     {
+        // Another clip with this name may have had a star once
+        if (Favorites.Has(c.Path)) Favorites.Moved(c.Path, path); else Favorites.Set([path], false);
         var (kind, when, extra, ours) = Parse(new FileInfo(path), !c.Picture);
         Clips = [.. Clips.Select(x => x == c ? new Clip { Path = path, App = c.App, Kind = ours ? kind : c.Kind, When = ours ? when : c.When, Size = c.Size, Info = c.Info, Broken = c.Broken, Edited = extra.StartsWith(" edited"), Unnamed = ours && extra == "" } : x)];
         Changed?.Invoke();

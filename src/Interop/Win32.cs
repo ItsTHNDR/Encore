@@ -77,6 +77,7 @@ public static unsafe class Win32
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern bool GetMonitorInfoW(nint monitor, ref MONITORINFOEX info);
     [DllImport("user32.dll")] public static extern nint MonitorFromPoint(POINT p, uint flags);
     [DllImport("user32.dll")] public static extern nint MonitorFromWindow(nint hwnd, uint flags);
+    [DllImport("user32.dll")] public static extern nint MonitorFromRect(RECT* r, uint flags);
 
     [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X, Y; }
     [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT p);
@@ -115,6 +116,11 @@ public static unsafe class Win32
     [DllImport("user32.dll")] public static extern nint GetForegroundWindow();
     [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW")] public static extern nint GetWindowLongPtr(nint hwnd, int index);
     [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW")] public static extern nint SetWindowLongPtr(nint hwnd, int index, nint value);
+    /// <summary>How a window is shown and where it goes back to.</summary>
+    [StructLayout(LayoutKind.Sequential)] public struct WINDOWPLACEMENT { public uint Length, Flags, Show; public POINT Min, Max; public RECT Normal; }
+    [StructLayout(LayoutKind.Sequential)] public struct WINDOWPOS { public nint Window, After; public int X, Y, Width, Height; public uint Flags; }
+    [DllImport("user32.dll")] public static extern bool GetWindowPlacement(nint hwnd, WINDOWPLACEMENT* p);
+    [DllImport("user32.dll")] public static extern bool SetWindowPlacement(nint hwnd, WINDOWPLACEMENT* p);
     [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(nint hwnd, out uint pid);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassNameW(nint hwnd, char* s, int max);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowTextW(nint hwnd, char* s, int max);

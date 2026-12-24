@@ -53,6 +53,9 @@ public abstract class Canvas : Control
     /// <summary>Paints everything. Called whenever anything might have changed.</summary>
     protected abstract void Draw(Graphics g);
 
+    /// <summary>Everything is painted.</summary>
+    protected virtual void Drawn() { }
+
     /// <summary>What covers the whole page for a while, if anything does.</summary>
     protected virtual void DrawCover(Graphics g) { }
 
@@ -63,8 +66,9 @@ public abstract class Canvas : Control
     public sealed class PaintTimes
     {
         readonly List<double> all = [];
-        public void Add(double ms) { if (all.Count > 500) all.RemoveAt(0); all.Add(ms); }
-        public void Clear() => all.Clear();
+        public void Add(double ms) { Count++; if (all.Count > 500) all.RemoveAt(0); all.Add(ms); }
+        public void Clear() { all.Clear(); Count = 0; }
+        public int Count { get; private set; }
         public double Typical => all.Count == 0 ? 0 : all.Order().ElementAt(all.Count / 2);
         public override string ToString() => all.Count == 0 ? "never" : $"{Typical:0.0} ms, at worst {all.Max():0.0} ms, {all.Count} times";
     }
@@ -84,6 +88,18 @@ public abstract class Canvas : Control
         return true;
     }
     public bool Press(string id) => DragBy(id, 0, 0);
+
+    /// <summary>A double click, with everything Windows sends for one.</summary>
+    public bool Twice(string id)
+    {
+        if (!Press(id) || Where(id) is not { } r) return false;
+        MouseEventArgs e = new(MouseButtons.Left, 2, r.X + r.Width / 2, r.Y + r.Height / 2, 0);
+        OnMouseDown(e); OnMouseDoubleClick(e); OnMouseUp(e);
+        return true;
+    }
+
+    /// <summary>Moves the mouse to where nothing is.</summary>
+    public void Nowhere() { pretend = new(1, 1); OnMouseMove(new(MouseButtons.None, 0, 1, 1, 0)); }
 
     /// <summary>Moves the mouse there.</summary>
     public void Hover(string id) { if (Where(id) is { } r) { pretend = new(r.X + r.Width / 2, r.Y + r.Height / 2); OnMouseMove(new(MouseButtons.None, 0, pretend.Value.X, pretend.Value.Y, 0)); } }
@@ -126,6 +142,7 @@ public abstract class Canvas : Control
         DrawCover(g);
         if (question != null) DrawQuestion(g);
         DrawSaid(g);
+        Drawn();
         if (!partly) foreach (var gone in eased.Keys.Except(easedNow).ToList()) eased.Remove(gone);
         if (Moving) { if (!frames.Enabled) frames.Start(); } else { frames.Stop(); lastFrame = 0; }
         // What's under the mouse may have moved
@@ -181,7 +198,10 @@ public abstract class Canvas : Control
 
     void ShowTip()
     {
-        if (ById(hot) is { Tip: { } t } s && held == null) tip.Show(t, this, s.R.Left, s.R.Bottom + S(6), 4000);
+        if (ById(hot) is not { Tip: { } t } s || held != null) return;
+        // Under it, or over it if the screen ends there
+        bool room = PointToScreen(new(0, s.R.Bottom)).Y + S(36) < Screen.FromControl(this).Bounds.Bottom;
+        tip.Show(t, this, s.R.Left, room ? s.R.Bottom + S(6) : s.R.Top - S(30), 4000);
     }
 
     protected override void OnMouseMove(MouseEventArgs e)
@@ -227,7 +247,16 @@ public abstract class Canvas : Control
     }
 
     protected override void OnMouseCaptureChanged(EventArgs e) { base.OnMouseCaptureChanged(e); if (!Capture && held != null) { var s = ById(held); held = null; s?.Dropped?.Invoke(); Invalidate(); } }
-    protected override void OnMouseDoubleClick(MouseEventArgs e) { base.OnMouseDoubleClick(e); if (e.Button == MouseButtons.Left) At(e.Location)?.Double?.Invoke(); }
+
+    /// <summary>The first click already did what a click does. The second one does only this.</summary>
+    protected override void OnMouseDoubleClick(MouseEventArgs e)
+    {
+        base.OnMouseDoubleClick(e);
+        if (e.Button != MouseButtons.Left || At(e.Location) is not { Double: { } twice } s) return;
+        held = null;
+        s.Dropped?.Invoke();
+        twice();
+    }
 
     protected override void OnMouseWheel(MouseEventArgs e)
     {
@@ -255,10 +284,40 @@ public abstract class Canvas : Control
         float a = Ease("said", saying);
         if (a <= 0 || said == "") return;
         int w = WidthOf(said, Theme.Strong) + S(40), h = S(42);
-        var r = new Rectangle((Width - w) / 2, Height - S(24) - h + (int)(S(14) * (1 - a)), w, h);
-        for (int i = 4; i > 0; i--) Theme.Fill(g, Color.FromArgb((int)(14 * a), 0, 0, 0), Rectangle.Inflate(r, S(i * 2), S(i * 2)), S(12 + i * 2));
-        Theme.Fill(g, Color.FromArgb((int)(255 * a), Theme.Mix(Theme.Card, Theme.TextMain, 0.09f)), r, S(12));
-        if (a > 0.4f) Write(g, said, Theme.Strong, Theme.TextMain, r, Theme.Center);
+        var r = new Rectangle((Width - w) / 2, Height - S(24) - SaidAbove - h + (int)(S(14) * (1 - a)), w, h);
+        OnTop(g, "said", Rectangle.Inflate(r, S(9), S(9)), (said, a), g =>
+        {
+            for (int i = 4; i > 0; i--) Theme.Fill(g, Color.FromArgb((int)(14 * a), 0, 0, 0), Rectangle.Inflate(r, S(i * 2), S(i * 2)), S(12 + i * 2));
+            Theme.Fill(g, Color.FromArgb((int)(255 * a), Theme.Mix(Theme.Card, Theme.TextMain, 0.09f)), r, S(12));
+            if (a > 0.4f) Write(g, said, Theme.Strong, Theme.TextMain, r, Theme.Center);
+        });
+    }
+
+    /// <summary>How much room has to stay free under it.</summary>
+    protected virtual int SaidAbove => 0;
+
+    // ---- on top of a picture ----
+
+    bool glass;   // drawing on something see-through right now
+
+    /// <summary>
+    /// Draws something that can lie over a playing clip. That one is on the window by itself, so what's over it has to be
+    /// as well. look says everything it depends on: while that's the same it doesn't have to be drawn again.
+    /// </summary>
+    protected virtual void OnTop(Graphics g, string id, Rectangle r, object look, Action<Graphics> draw) => draw(g);
+
+    /// <summary>A see-through picture of this part of the page.</summary>
+    protected Bitmap Glass(Rectangle r, Action<Graphics> draw)
+    {
+        var b = new Bitmap(r.Width, r.Height, System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
+        using var g = Graphics.FromImage(b);
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+        g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAlias;
+        g.TranslateTransform(-r.X, -r.Y);
+        glass = true;
+        try { draw(g); } finally { glass = false; }
+        return b;
     }
 
     /// <summary>Dims the page so far. Nothing on it can be clicked until this isn't called anymore.</summary>
@@ -431,6 +490,7 @@ public abstract class Canvas : Control
 
     protected void Write(Graphics g, string s, Font f, Color c, Rectangle r, TextFormatFlags flags = Theme.Left)
     {
+        if (glass) { Theme.TextOnGlass(g, s, Theme.At(f, K), c, r, flags); return; }
         if (view != default) flags |= TextFormatFlags.PreserveGraphicsClipping;
         Theme.Text(g, s, Theme.At(f, K), c, r, flags);
     }
@@ -445,8 +505,12 @@ public abstract class Canvas : Control
         return h;
     }
 
-    protected void Glyph(Graphics g, string glyph, Color c, Rectangle r, Font? f = null) =>
-        TextRenderer.DrawText(g, glyph, Theme.At(f ?? Theme.Icons, K), r, c, TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding | TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.PreserveGraphicsClipping);
+    protected void Glyph(Graphics g, string glyph, Color c, Rectangle r, Font? f = null)
+    {
+        if (glyph is Glyphs.Full or Glyphs.Unfull) { int n = S(16); Theme.Brackets(g, c, new RectangleF(r.X + (r.Width - n) / 2f, r.Y + (r.Height - n) / 2f, n, n), glyph == Glyphs.Unfull); }
+        else if (glass) Theme.TextOnGlass(g, glyph, Theme.At(f ?? Theme.Icons, K), c, r, Theme.Center);
+        else TextRenderer.DrawText(g, glyph, Theme.At(f ?? Theme.Icons, K), r, c, TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding | TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.PreserveGraphicsClipping);
+    }
 
     protected void Card(Graphics g, Rectangle r, Color? c = null) => Theme.Fill(g, c ?? Theme.Card, r, S(12));
 

@@ -243,37 +243,6 @@ public static unsafe class Exporter
     /// <summary>What happens to the picture on the way. Keys: what was pressed, to be drawn on it at this spot.</summary>
     sealed record Look(RECT? Part, bool Fill, KeyTrack? Keys, PointF Spot) { public bool Untouched => Part == null && Keys == null; }
 
-    /// <summary>The overlay as it's laid on each picture. Only drawn again when another key is pressed.</summary>
-    sealed class Sticker : IDisposable
-    {
-        readonly Gpu gpu;
-        readonly KeyOverlay art = new();
-        readonly Size size;
-        nint texture;
-        ulong? shown;
-        public nint Texture => texture;
-        public RECT Place { get; }
-
-        public Sticker(Gpu gpu, PointF spot, int width, int height)
-        {
-            this.gpu = gpu;
-            Place = Edit.Whole(KeyOverlay.Place(spot, width, height), width, height, 2);
-            size = new Size(Place.Width, Place.Height);
-            texture = gpu.CreateTexture(size.Width, size.Height, Dxgi.Bgra8, 0x20);
-        }
-
-        public void Show(ulong down)
-        {
-            if (shown == down) return;
-            var b = art.Picture(size, down);
-            var d = b.LockBits(new Rectangle(Point.Empty, size), System.Drawing.Imaging.ImageLockMode.ReadOnly, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
-            try { gpu.Write(texture, d.Scan0, d.Stride); } finally { b.UnlockBits(d); }
-            shown = down;
-        }
-
-        public void Dispose() { Com.Release(ref texture); art.Dispose(); }
-    }
-
     static Track Again(Track v, long[] times, int first, int last, EncoderConfig cfg, Look look, int every, Spool spool, Action<double> progress, CancellationToken cancel)
     {
         using var gpu = new Gpu();
@@ -308,7 +277,8 @@ public static unsafe class Exporter
 
         using var e = new NvEncoder(gpu, cfg, Take);
         using var scale = new Scaler(gpu, cfg.Width, cfg.Height, Dxgi.YuvStudio709, Dxgi.YuvStudio709);
-        using var sticker = look.Keys == null ? null : new Sticker(gpu, look.Spot, cfg.Width, cfg.Height);
+        using var sticker = new KeySticker(gpu);
+        var spot = Edit.Whole(KeyOverlay.Place(look.Spot, cfg.Width, cfg.Height), cfg.Width, cfg.Height, 2);
         double Moment(int n) => (times[n < pick.Count ? pick[n] : last] - d.Track.Skip) / d.Rate;
         long want = d.Units(times[pick[0]]), slack = d.Units((long)(d.Rate / cfg.Fps / 4));
         d.Start(d.KeyBefore(want + slack));
@@ -321,8 +291,8 @@ public static unsafe class Exporter
             if (p.Time < d.Units(times[pick[n]]) - slack) continue;
             nint t;
             while ((t = e.NextTexture(1000)) == 0) cancel.ThrowIfCancellationRequested();
-            sticker?.Show(look.Keys!.During(Moment(n), Moment(n + 1)));
-            scale.Draw(p.Texture, p.Slice, d.Width, d.Height, t, look.Part, look.Fill, sticker?.Texture ?? 0, sticker?.Place ?? default);
+            var over = look.Keys == null ? 0 : sticker.Show(new Size(spot.Width, spot.Height), look.Keys.During(Moment(n), Moment(n + 1)));
+            scale.Draw(p.Texture, p.Slice, d.Width, d.Height, t, look.Part, look.Fill, over, spot);
             while (!e.Encode(n, n % keyEvery == 0, 1000)) cancel.ThrowIfCancellationRequested();
             n++;
             if (n % 30 == 0) progress?.Invoke((double)n / pick.Count);

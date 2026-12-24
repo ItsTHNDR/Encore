@@ -124,6 +124,12 @@ public sealed unsafe class Scaler(Gpu gpu, int outWidth, int outHeight, int inCo
         finally { Com.Release(ref view); }
     }
 
+    /// <summary>Lets go of one texture that's about to be destroyed.</summary>
+    public void Forget(nint texture)
+    {
+        foreach (var views in new[] { outputs, overs }) if (views.Remove(texture, out var v)) Com.Release(ref v);
+    }
+
     /// <summary>Forget views of textures that are about to be destroyed.</summary>
     public void Reset()
     {
