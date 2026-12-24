@@ -15,6 +15,8 @@
   <img src="screenshots/home.png" width="860" alt="Home">
 </p>
 
+<p align="center">If it helped, leave a star ⭐</p>
+
 ## Use
 Download `Encore.exe` from [Releases](https://github.com/ItsTHNDR/Encore/releases/latest) and run it. It lives in the tray and starts with Windows. Close the window whenever you like, it keeps going.
 
