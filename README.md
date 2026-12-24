@@ -32,6 +32,9 @@ Change any of them in **Keybinds**, mouse buttons work too.
 
 - **Tray**: left-click the icon to open Encore, right-click for everything else. Can't see it? It's under the `^` arrow by the clock, drag it out.
 - **Clips** go to `Videos\Encore`, in a folder per game or app. With nothing maximized they go to `Desktop`. Settings can move them, or split replays, recordings and screenshots.
+- **Favorites**: the star on a clip puts it in the **Favorite** tab. **Hide Favorite** leaves those out of the other tabs.
+- **Several at once**: click the circles on clips (`Shift` takes everything in between), then star, copy or delete them together.
+- **Full screen**: the button next to the volume, `F`, or a double click on the clip. `Esc` goes back.
 - **Editor**: trim, zoom, crop, or shrink a clip to fit Discord. The game, Discord and your mic each have their own volume, and the whole clip goes up to 300%. Click the time to jump to an exact second or frame. Saving asks: replace the original or make a copy.
 - **Keyboard and mouse overlay**: shows what you press in clips of games. Turn it on in Settings. In the editor you can move it or take it off.
 - **Mic**: Settings has noise suppression, and a mic test to hear the difference.
