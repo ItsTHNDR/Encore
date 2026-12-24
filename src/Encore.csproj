@@ -10,7 +10,7 @@
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
     <AssemblyName>Encore</AssemblyName>
     <RootNamespace>Encore</RootNamespace>
-    <Version>0.1.2</Version>
+    <Version>0.1.3</Version>
     <Product>Encore</Product>
     <Description>Encore</Description>
     <!-- No designer: controls are built in code, so designer serialization hints don't apply -->
@@ -42,6 +42,7 @@
 
   <ItemGroup>
     <EmbeddedResource Include="app.ico" LogicalName="app.ico" Condition="Exists('app.ico')" />
+    <EmbeddedResource Include="more\*.png" LogicalName="more.%(Filename)%(Extension)" />
   </ItemGroup>
 
 </Project>

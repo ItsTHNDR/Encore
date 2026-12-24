@@ -83,10 +83,11 @@ sealed class SettingsPage : Canvas
     const int RowHeight = 62;
 
     /// <summary>One line: what it is on the left, room for the control on the right.</summary>
-    Rectangle Row(Graphics g, string name, string about, int control, Color? tint = null)
+    Rectangle Row(Graphics g, string name, string about, int control, Color? tint = null, int indent = 0)
     {
         var r = new Rectangle(x + S(20), y, width - S(40), S(RowHeight));
         if (y > top) { using var line = new Pen(Theme.Line); g.DrawLine(line, r.X, y, r.Right, y); }
+        r.X += indent; r.Width -= indent;
         int tw = r.Width - control - S(16);
         if (about == "") Write(g, name, Theme.Strong, Theme.TextMain, new Rectangle(r.X, r.Y, tw, r.Height));
         else
@@ -190,6 +191,16 @@ sealed class SettingsPage : Canvas
             using (var b = new SolidBrush(Theme.Hex(p.Accent))) g.FillPie(b, c.X, c.Y, c.Width, c.Height, 45, 180);
             using (var pen = new Pen(me ? Theme.TextMain : Theme.Mix(Theme.Text3, Theme.Card, Hot("look" + i) ? 0f : 0.5f), me ? S(2) : 1)) g.DrawEllipse(pen, c);
             Hit("look" + i, Rectangle.Inflate(c, S(3), S(3)), () => window.Link.Set(a => a.Theme = p.Name), p.Name);
+        }
+        y += S(28);
+
+        Section(g, "More from ItsTHNDR", 0, S(RowHeight) * MoreApp.All.Length);
+        foreach (var app in MoreApp.All)
+        {
+            int size = S(36), at = y + (S(RowHeight) - size) / 2, get = ButtonWidth("Get");
+            var mr = Row(g, app.Name, app.About, get, indent: size + S(14));
+            g.DrawImage(app.Icon(size), new Rectangle(x + S(20), at, size, size));
+            Button(g, "more-" + app.Name, new Rectangle(mr.X, mr.Y + S(1), get, S(34)), "Get", () => ClipCanvas.Start(app.Page), tip: "Opens its GitHub page");
         }
         y += S(24);
 
