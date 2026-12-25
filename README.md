@@ -102,6 +102,3 @@ Needs Windows 11 and an Nvidia graphics card.
 ```
 dotnet publish src -c Release -o dist
 ```
-
-## License
-[GPL-3.0](LICENSE)
