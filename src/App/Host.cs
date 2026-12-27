@@ -3,6 +3,7 @@ using System.Runtime.InteropServices;
 using Encore.Core;
 using Encore.Engine;
 using Encore.Interop;
+using Encore.Stats;
 using Encore.UI;
 using Microsoft.Win32;
 
@@ -17,12 +18,13 @@ public sealed class Host : ApplicationContext
     readonly RecordingEngine engine;
     readonly Hotkeys keys;
     readonly Popup popup = new();
+    readonly PerfOverlay perf;
     readonly NotifyIcon tray = new();
     readonly ContextMenuStrip menu = new();
     readonly Ipc.Server server;
     readonly Heart heart = new();
     readonly System.Windows.Forms.Timer second = new() { Interval = 1000 };
-    readonly ToolStripMenuItem update, save, saveOther, record, recordOther, pause, shot, mute, replay;
+    readonly ToolStripMenuItem update, save, saveOther, record, recordOther, pause, shot, mute, replay, numbers;
     AppSettings settings;
     Process? guard;
     Logo.Look look = (Logo.Look)(-1);
@@ -41,7 +43,7 @@ public sealed class Host : ApplicationContext
         try { using var me = Process.GetCurrentProcess(); me.PriorityClass = ProcessPriorityClass.AboveNormal; } catch (System.ComponentModel.Win32Exception) { }
         Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
         Application.ThreadException += (_, e) => Log.Error("Message loop", e.Exception);
-        AppDomain.CurrentDomain.UnhandledException += (_, e) => Log.Write($"Crash: {e.ExceptionObject}");
+        AppDomain.CurrentDomain.UnhandledException += (_, e) => { Log.Write($"Crash: {e.ExceptionObject}"); Log.Flush(); };
         ApplicationConfiguration.Initialize();
         using var host = new Host(args);
         Application.Run(host);
@@ -55,9 +57,11 @@ public sealed class Host : ApplicationContext
         settings = AppSettings.Load();
         Theme.Apply(Themes.ByName(settings.Theme));
         bool again = args.Contains("--again");
-        Log.Write($"Encore {Application.ProductVersion.Split('+')[0]} starts{(again ? " again" : "")}, replay {(settings.ReplayOn ? $"{settings.ReplayMinutes} min" : "off")}");
+        Log.Write($"Encore {Updates.Current} ({Program.Card}) starts{(again ? " again" : "")}, replay {(settings.ReplayOn ? $"{settings.ReplayMinutes} min" : "off")}");
         engine = new RecordingEngine(settings);
         engine.Notify += Show;
+        perf = new PerfOverlay(engine.Apps, () => popup.Window);
+        perf.Use(settings.Perf);
         keys = new Hotkeys(Do);
         keys.Set(settings);
 
@@ -76,6 +80,7 @@ public sealed class Host : ApplicationContext
         mute = Item("Mute mic", () => Do(Command.MuteMic));
         menu.Items.Add(new ToolStripSeparator());
         replay = Item("Instant Replay", () => Do(Command.ReplayOnOff));
+        numbers = Item("Performance overlay", () => Do(Command.PerfOverlay));
         Item("Open clips folder", () => { Directory.CreateDirectory(settings.Folder); Process.Start("explorer.exe", $"\"{settings.Folder}\"")?.Dispose(); });
         menu.Items.Add(new ToolStripSeparator());
         Item("Quit Encore", Quit);
@@ -148,10 +153,11 @@ public sealed class Host : ApplicationContext
         mute.Text = s.MicMuted ? "Unmute mic" : "Mute mic";
         mute.Enabled = s.MicOn;
         replay.Checked = s.ReplayOn;
+        numbers.Checked = settings.Perf.On;
         update.Visible = Updates.IsNewer(newest.Version);
         update.Enabled = got == null;
         update.Text = got != null ? $"Getting Encore {newest.Version}..." : $"Update to {newest.Version}";
-        foreach (var (i, c) in new[] { (save, Command.SaveReplay), (record, Command.Record), (pause, Command.Pause), (shot, Command.Screenshot), (mute, Command.MuteMic), (replay, Command.ReplayOnOff), (saveOther, Command.SaveOther), (recordOther, Command.RecordOther) })
+        foreach (var (i, c) in new[] { (save, Command.SaveReplay), (record, Command.Record), (pause, Command.Pause), (shot, Command.Screenshot), (mute, Command.MuteMic), (replay, Command.ReplayOnOff), (numbers, Command.PerfOverlay), (saveOther, Command.SaveOther), (recordOther, Command.RecordOther) })
             i.ShortcutKeyDisplayString = KeyCombo.For(settings, c).ToString();
     }
 
@@ -168,6 +174,7 @@ public sealed class Host : ApplicationContext
             case Command.Pause: engine.TogglePause(); break;
             case Command.MuteMic: ui.BeginInvoke(() => Mute(!settings.MicMuted)); break;
             case Command.ReplayOnOff: ui.BeginInvoke(() => Replay(!settings.ReplayOn)); break;
+            case Command.PerfOverlay: ui.BeginInvoke(() => Numbers(!settings.Perf.On)); break;
         }
     }
 
@@ -187,19 +194,46 @@ public sealed class Host : ApplicationContext
         Show(on ? new(NoticeKind.ReplayOn, "Instant Replay is on") : new(NoticeKind.ReplayOff, "Instant Replay is off", "Nothing is kept until it's on again"));
     }
 
+    /// <summary>The performance overlay. In a game you see it come and go, anywhere else it has to be said.</summary>
+    void Numbers(bool on)
+    {
+        if (on == settings.Perf.On) return;
+        var s = settings.Copy();
+        s.Perf.On = on;
+        Use(s);
+        if (AppTracker.Playing() == null) Show(on ? new(NoticeKind.PerfOn, "Performance overlay is on", "You'll see it while you play") : new(NoticeKind.PerfOff, "Performance overlay is off"));
+    }
+
     /// <summary>Takes over new settings, here and in the engine, and keeps them.</summary>
     void Use(AppSettings s)
     {
         settings = s.Fix();
         Theme.Apply(Themes.ByName(settings.Theme));
         engine.Apply(settings);
+        perf.Use(settings.Perf);
         keys.Set(settings);
         Autostart.Set(settings.StartWithWindows);
         Save();
         Label();
     }
 
-    void Save() { try { settings.Save(); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { Log.Error("Saving the settings", e); } }
+    Task saved = Task.CompletedTask;
+
+    /// <summary>One after another in the background. A busy disk can take half a minute for it, and a guard that sees nothing move for that long starts Encore over.</summary>
+    void Save()
+    {
+        var s = settings.Copy();
+        saved = saved.ContinueWith(_ =>
+        {
+            for (int i = 0; ; i++)
+                try { s.Save(); return; }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException)   // the window may be reading it just now
+                {
+                    if (i == 5) { Log.Error("Saving the settings", e); return; }
+                    Thread.Sleep(100);
+                }
+        }, TaskScheduler.Default);
+    }
 
     void Show(Notice n)
     {
@@ -228,6 +262,7 @@ public sealed class Host : ApplicationContext
             case "shot": Do(Command.Screenshot); break;
             case "mute": On(() => { Mute(a.On ?? !settings.MicMuted); return 0; }); break;
             case "replay": On(() => { Replay(a.On ?? !settings.ReplayOn); return 0; }); break;
+            case "perf": On(() => { Numbers(a.On ?? !settings.Perf.On); return 0; }); break;
             case "quit": ui.BeginInvoke(Quit); break;
             case "tray": Show(new(NoticeKind.Tray, "Encore is still running", "Its icon is down by the clock")); break;
             case "look": On(() => { Look(); return 0; }); break;
@@ -245,6 +280,7 @@ public sealed class Host : ApplicationContext
     EngineStatus Status()
     {
         var s = engine.Status();
+        s.PerfOn = settings.Perf.On;
         s.Update = new() { Version = Updates.IsNewer(newest.Version) ? newest.Version : null, Checked = newest.Checked, Problem = newest.Problem, Looking = helper != null && got == null, Got = got, Ready = ready };
         return s;
     }
@@ -337,7 +373,9 @@ public sealed class Host : ApplicationContext
         tray.Visible = false;
         keys.Dispose();
         server.Dispose();
+        perf.Dispose();
         engine.Dispose();
+        saved.Wait(10_000);
     }
 
     protected override void Dispose(bool disposing)

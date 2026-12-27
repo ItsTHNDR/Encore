@@ -25,7 +25,7 @@ public unsafe struct Mapped { public byte* Data; public uint RowPitch, DepthPitc
 /// <summary>One graphics device: textures, copies, reading back pixels. Safe to use from more than one thread.</summary>
 public sealed unsafe class Gpu : IDisposable
 {
-    static readonly Guid IidDxgiFactory1 = new("770aae78-f26f-4dba-a829-253c83d1b387");
+    static readonly Guid IidDxgiFactory6 = new("c1b6694f-ff09-44a9-b03c-77900a0a1d17"), IidDxgiAdapter = new("2411e7e1-12ac-4ccf-bd14-9798e8534dc0");
     static readonly Guid IidMultithread = new("9b7e4e00-342c-4106-a19f-4f2704f689f0");
     static readonly Guid IidDxgiDevice = new("54ec77fa-1377-44e6-8c32-88fd5f44c84c");
     static readonly Guid IidVideoDevice = new("10ec4d5b-975a-4689-b9e4-d0aac30fe333");
@@ -33,45 +33,86 @@ public sealed unsafe class Gpu : IDisposable
     public static readonly Guid IidTexture2D = new("6f15aaf2-d208-4e89-9ab4-489535d34f9c");
 
     public nint Device, Context, VideoDevice, VideoContext;
-    public string Name { get; private set; } = "";
-    public uint Vendor { get; private set; }
-    public bool IsNvidia => Vendor == 0x10DE;
+    /// <summary>One of this PC's cards. Luid is what Windows calls it, for as long as Windows is running.</summary>
+    public sealed record Card(string Name, uint Vendor, long Luid) { public bool IsNvidia => Vendor == 0x10DE; }
+    readonly Card card;
+    public string Name => card.Name;
+    public uint Vendor => card.Vendor;
+    public bool IsNvidia => card.IsNvidia;
+    public long Luid => card.Luid;
 
-    [DllImport("dxgi.dll")] static extern int CreateDXGIFactory1(Guid* iid, nint* factory);
+    [DllImport("dxgi.dll")] static extern int CreateDXGIFactory2(uint flags, Guid* iid, nint* factory);
     [DllImport("d3d11.dll")]
     static extern int D3D11CreateDevice(nint adapter, int driverType, nint software, uint flags, int* levels, uint levelCount, uint sdk, nint* device, int* level, nint* context);
 
-    /// <summary>Opens the Nvidia card if there is one, otherwise the first real card.</summary>
+    static nint Factory()
+    {
+        nint f = 0;
+        fixed (Guid* g = &IidDxgiFactory6) Com.Check(CreateDXGIFactory2(0, g, &f), "Graphics cards");
+        return f;
+    }
+
+    /// <summary>All the real cards. First the one games run on.</summary>
+    public static List<Card> Cards()
+    {
+        var all = new List<Card>();
+        nint factory = Factory();
+        var desc = stackalloc byte[304];
+        for (uint i = 0; ; i++)
+        {
+            nint a = 0;
+            fixed (Guid* g = &IidDxgiAdapter) if (((delegate* unmanaged<nint, uint, int, Guid*, nint*, int>)Com.Vt(factory)[29])(factory, i, 2, g, &a) < 0) break;   // EnumAdapterByGpuPreference: the strongest first
+            ((delegate* unmanaged<nint, byte*, int>)Com.Vt(a)[8])(a, desc);   // GetDesc
+            Com.Release(ref a);
+            var c = new Card(new string((char*)desc), *(uint*)(desc + 256), *(long*)(desc + 296));
+            using var k = Kmt.Card.Open(c.Luid);
+            if (c.Vendor != 0x1414 && k?.Real != false) all.Add(c);   // 1414 is Windows itself, drawing with the processor
+        }
+        Com.Release(ref factory);
+        return all;
+    }
+
+    static readonly HashSet<long> useless = [], useful = [];
+
+    /// <summary>
+    /// The card to record with: the strongest, which is how Windows lists them. In the download for Nvidia cards one of those
+    /// goes before any other. Cards that turned out to have no video encoder come last.
+    /// </summary>
+    public static Card? Pick(IEnumerable<Card> strongestFirst, bool nvidiaFirst, ICollection<long> without) =>
+        strongestFirst.OrderBy(c => without.Contains(c.Luid)).ThenBy(c => nvidiaFirst && !c.IsNvidia).FirstOrDefault();
+
+    static Card? Best() { lock (useless) return Pick(Cards(), Program.Card == "NVIDIA", useless); }
+
+    /// <summary>It makes videos, so if it ever doesn't, that's only for a moment.</summary>
+    public void Works() { lock (useless) useful.Add(Luid); }
+
+    /// <summary>This card can't make videos, a few small ones can't. True if there's another one to try: the next one opened is that.</summary>
+    public bool GiveUp()
+    {
+        lock (useless)
+        {
+            if (useful.Contains(Luid) || !useless.Add(Luid)) return false;
+            if (Best() is not { } other || useless.Contains(other.Luid)) return false;
+            Core.Log.Write($"{Name} can't make videos, going on with {other.Name}");
+            return true;
+        }
+    }
+
     public Gpu()
     {
-        nint factory = 0, pick = 0;
-        fixed (Guid* g = &IidDxgiFactory1) Com.Check(CreateDXGIFactory1(g, &factory), "CreateDXGIFactory1");
+        card = Best() ?? throw new InvalidOperationException("No graphics card found");
+        nint factory = Factory(), adapter = 0;
         try
         {
-            var desc = stackalloc byte[304];
-            for (uint i = 0; ; i++)
-            {
-                nint a = 0;
-                if (((delegate* unmanaged<nint, uint, nint*, int>)Com.Vt(factory)[12])(factory, i, &a) < 0) break;   // EnumAdapters1
-                ((delegate* unmanaged<nint, byte*, int>)Com.Vt(a)[8])(a, desc);                                        // GetDesc
-                uint vendor = *(uint*)(desc + 256);
-                bool software = vendor == 0x1414;
-                if (!software && (pick == 0 || (vendor == 0x10DE && Vendor != 0x10DE)))
-                {
-                    Com.Release(ref pick);
-                    pick = a; Vendor = vendor; Name = new string((char*)desc);
-                }
-                else Com.Release(ref a);
-            }
-            if (pick == 0) throw new InvalidOperationException("No graphics card found");
-
+            long luid = card.Luid;
+            fixed (Guid* g = &IidDxgiAdapter) Com.Check(((delegate* unmanaged<nint, long, Guid*, nint*, int>)Com.Vt(factory)[26])(factory, luid, g, &adapter), "Graphics card");   // EnumAdapterByLuid
             var levels = stackalloc int[] { 0xb100, 0xb000 };
             int got;
             nint dev = 0, ctx = 0;
-            Com.Check(D3D11CreateDevice(pick, 0, 0, 0x20 | 0x800 | 0x8, levels, 2, 7, &dev, &got, &ctx), "D3D11CreateDevice");   // BGRA, video, and no driver thread of its own: that one spins and eats a third of a core
+            Com.Check(D3D11CreateDevice(adapter, 0, 0, 0x20 | 0x800 | 0x8, levels, 2, 7, &dev, &got, &ctx), "D3D11CreateDevice");   // BGRA, video, and no driver thread of its own: that one spins and eats a third of a core
             Device = dev; Context = ctx;
         }
-        finally { Com.Release(ref pick); Com.Release(ref factory); }
+        finally { Com.Release(ref adapter); Com.Release(ref factory); }
 
         var mt = Com.Query(Device, IidMultithread);
         ((delegate* unmanaged<nint, int, int>)Com.Vt(mt)[5])(mt, 1);
@@ -115,13 +156,21 @@ public sealed unsafe class Gpu : IDisposable
     public void CopyRegion(nint dst, nint src, uint srcSlice) =>
         ((delegate* unmanaged<nint, nint, uint, uint, uint, uint, nint, uint, nint, void>)Com.Vt(Context)[46])(Context, dst, 0, 0, 0, 0, src, srcSlice, 0);
 
+    /// <summary>Copies a part of one texture to a spot on another.</summary>
+    public void CopyPart(nint dst, int x, int y, nint src, RECT part)
+    {
+        var box = stackalloc int[] { part.Left, part.Top, 0, part.Right, part.Bottom, 1 };
+        ((delegate* unmanaged<nint, nint, uint, uint, uint, uint, nint, uint, int*, void>)Com.Vt(Context)[46])(Context, dst, 0, (uint)x, (uint)y, 0, src, 0, box);
+    }
+
     /// <summary>Puts pixels from memory on a whole texture.</summary>
     public void Write(nint texture, nint pixels, int stride) => ((delegate* unmanaged<nint, nint, uint, nint, nint, uint, uint, void>)Com.Vt(Context)[48])(Context, texture, 0, 0, pixels, (uint)stride, 0);
 
-    public Mapped Map(nint texture)
+    /// <param name="how">1 = to read it, 3 = to change it.</param>
+    public Mapped Map(nint texture, uint how = 1)
     {
         Mapped m;
-        Com.Check(((delegate* unmanaged<nint, nint, uint, uint, uint, Mapped*, int>)Com.Vt(Context)[14])(Context, texture, 0, 1, 0, &m), "Map");
+        Com.Check(((delegate* unmanaged<nint, nint, uint, uint, uint, Mapped*, int>)Com.Vt(Context)[14])(Context, texture, 0, how, 0, &m), "Map");
         return m;
     }
 

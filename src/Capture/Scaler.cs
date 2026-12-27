@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using Encore.Core;
 using Encore.Interop;
 
 namespace Encore.Capture;
@@ -21,6 +22,9 @@ public sealed unsafe class Scaler(Gpu gpu, int outWidth, int outHeight, int inCo
 
     nint enumerator, processor;
     uint inW, inH;
+    bool single;            // this video unit takes only one picture at a time
+    nint spot, upper;     // for laying the second one on by hand: that part of the target, and the second picture
+    Size spotSize, upperSize;
     RECT from, to, overTo;
     readonly Dictionary<nint, nint> outputs = [], overs = [];
 
@@ -37,10 +41,12 @@ public sealed unsafe class Scaler(Gpu gpu, int outWidth, int outHeight, int inCo
         Com.Check(((delegate* unmanaged<nint, nint, uint, nint*, int>)Com.Vt(gpu.VideoDevice)[4])(gpu.VideoDevice, e, 0, &p), "CreateVideoProcessor");
         processor = p;
         inW = w; inH = h; from = to = overTo = default;
+        var caps = stackalloc uint[9];
+        single = ((delegate* unmanaged<nint, uint*, int>)Com.Vt(e)[9])(e, caps) < 0 || caps[7] < 2 || caps[8] < 2;   // how many pictures at once
 
         var c = gpu.VideoContext;
         var vt = Com.Vt(c);
-        for (uint i = 0; i < 2; i++)
+        for (uint i = 0; i < (single ? 1 : 2); i++)
         {
             ((delegate* unmanaged<nint, nint, uint, int, void>)vt[27])(c, p, i, 0);            // progressive
             ((delegate* unmanaged<nint, nint, uint, int, void>)vt[37])(c, p, i, 0);            // no driver "enhancements"
@@ -98,6 +104,13 @@ public sealed unsafe class Scaler(Gpu gpu, int outWidth, int outHeight, int inCo
     {
         var desc = Gpu.Describe(source);
         if (processor == 0 || inW != desc.Width || inH != desc.Height) Setup(desc.Width, desc.Height);
+        if (over != 0 && !single) single = !Blends(gpu, target);
+        if (over != 0 && single)
+        {
+            Draw(source, slice, width, height, target, part, fill);
+            LayOn(target, over, place);
+            return;
+        }
         var src = part ?? new RECT(0, 0, width, height);
         var dst = fill ? new RECT(0, 0, outWidth, outHeight) : Fit(src.Width, src.Height, outWidth, outHeight);
         if (src != from || dst != to) { Put(0, src, dst); from = src; to = dst; }
@@ -124,6 +137,133 @@ public sealed unsafe class Scaler(Gpu gpu, int outWidth, int outHeight, int inCo
         finally { Com.Release(ref view); }
     }
 
+    // ---- one on top of the other, by hand ----
+
+    static readonly Dictionary<(long Card, int Format), bool> tried = [];
+#if SELFTEST
+    /// <summary>Tests can act as if the card couldn't do it.</summary>
+    public static volatile bool ByHand;
+#endif
+
+    /// <summary>Not every card's video unit can lay a see-through picture on another, and some only say so. It's tried out once.</summary>
+    static bool Blends(Gpu gpu, nint like)
+    {
+#if SELFTEST
+        if (ByHand) return false;
+#endif
+        int format = Gpu.Describe(like).Format;
+        lock (tried)
+        {
+            if (tried.TryGetValue((gpu.Luid, format), out bool works)) return works;
+            tried[(gpu.Luid, format)] = true;   // while it's being tried, and that's what's left if something goes wrong
+            const int n = 256, half = n / 2;
+            bool yuv = format == Dxgi.Nv12;
+            nint back = 0, front = 0, target = 0, read = 0;
+            using var s = new Scaler(gpu, n, n, Dxgi.YuvStudio709, yuv ? Dxgi.YuvStudio709 : Dxgi.RgbFull709);
+            try
+            {
+                back = gpu.CreateTexture(n, n, Dxgi.Nv12, 0x20);
+                front = gpu.CreateTexture(half, half, Dxgi.Bgra8, 0x20);
+                target = gpu.CreateTexture(n, n, format, 0x20);
+                read = gpu.CreateTexture(n, n, format, 0, usage: 3, cpu: 0x20000);
+                // White on dark: a quarter of it solid, a quarter half see-through, the rest not there at all
+                var dark = new byte[n * n * 3 / 2];
+                dark.AsSpan(0, n * n).Fill(50); dark.AsSpan(n * n).Fill(128);
+                var white = new uint[half * half];
+                for (int i = 0; i < white.Length; i++) white[i] = (i / half < half / 2 ? i % half < half / 2 ? 255u : 128 : 0) << 24 | 0xFFFFFF;
+                fixed (byte* d = dark) gpu.Write(back, (nint)d, n);
+                fixed (uint* w = white) gpu.Write(front, (nint)w, half * 4);
+                s.Draw(back, 0, n, n, target, null, true, front, new RECT(half, half, n, n));
+                gpu.Copy(read, target);
+                var m = gpu.Map(read);
+                int At(int x, int y) => m.Data[y * m.RowPitch + (yuv ? x : x * 4 + 1)];
+                int none = At(20, 20), solid = At(half + 30, half + 30), mid = At(n - 30, half + 30), gone = At(half + 30, n - 30);
+                gpu.Unmap(read);
+                int top = yuv ? 235 : 255;
+                works = solid > top - 12 && Math.Abs(gone - none) < 6 && Math.Abs(mid - (none + top) / 2) < 16 && none < 70;
+                if (!works) Log.Write($"{gpu.Name} can't lay one picture on another (format {format}: {none}, {solid}, {mid}, {gone}), doing it by hand");
+            }
+            catch (NativeError e) { works = false; Log.Write($"{gpu.Name} can't lay one picture on another: {e.Message}"); }
+            finally
+            {
+                s.Reset();
+                Com.Release(ref back); Com.Release(ref front); Com.Release(ref target); Com.Release(ref read);
+            }
+            return tried[(gpu.Luid, format)] = works;
+        }
+    }
+
+    /// <summary>A texture to read from or change in memory, this big at least once.</summary>
+    nint InMemory(ref nint texture, ref Size have, int width, int height, int format)
+    {
+        if (texture != 0 && have == new Size(width, height)) return texture;
+        Com.Release(ref texture);
+        have = new(width, height);
+        return texture = gpu.CreateTexture(width, height, format, 0, usage: 3, cpu: 0x30000);
+    }
+
+    void LayOn(nint target, nint over, RECT place)
+    {
+        var t = Gpu.Describe(target);
+        var o = Gpu.Describe(over);
+        bool yuv = t.Format == Dxgi.Nv12;
+        // Colors in a video come in blocks of two by two
+        int even = yuv ? 1 : 0;
+        var r = new RECT(Math.Max(0, place.Left) & ~even, Math.Max(0, place.Top) & ~even, Math.Min((int)t.Width, place.Right + even & ~even), Math.Min((int)t.Height, place.Bottom + even & ~even));
+        if (r.Width <= 0 || r.Height <= 0) return;
+        var under = InMemory(ref spot, ref spotSize, r.Width, r.Height, t.Format);
+        var top = InMemory(ref upper, ref upperSize, (int)o.Width, (int)o.Height, o.Format);
+        gpu.CopyPart(under, 0, 0, target, r);
+        gpu.Copy(top, over);
+        var a = gpu.Map(top);
+        var b = gpu.Map(under, 3);
+        try
+        {
+            // Which pixel of the second picture ends up here, or null
+            byte* From(int x, int y)
+            {
+                int sx = x + r.Left - place.Left, sy = y + r.Top - place.Top;
+                if (sx < 0 || sy < 0 || sx >= place.Width || sy >= place.Height) return null;
+                if (place.Width != (int)o.Width) sx = (int)((sx + 0.5) * o.Width / place.Width);
+                if (place.Height != (int)o.Height) sy = (int)((sy + 0.5) * o.Height / place.Height);
+                return a.Data + (long)sy * a.RowPitch + sx * 4;
+            }
+            static byte Mix(int was, double now, double alpha) => (byte)Math.Clamp(was + (now - was) * alpha + 0.5, 0, 255);
+            for (int y = 0; y < r.Height; y++)
+            {
+                byte* line = b.Data + (long)y * b.RowPitch;
+                for (int x = 0; x < r.Width; x++)
+                {
+                    var c = From(x, y);
+                    if (c == null || c[3] == 0) continue;
+                    double k = c[3] / 255.0;
+                    if (yuv) line[x] = Mix(line[x], 16 + 0.1826 * c[2] + 0.6142 * c[1] + 0.0620 * c[0], k);
+                    else for (int i = 0; i < 3; i++) line[x * 4 + i] = Mix(line[x * 4 + i], c[i], k);
+                }
+            }
+            for (int y = 0; yuv && y < r.Height; y += 2)
+            {
+                byte* line = b.Data + (long)(r.Height + y / 2) * b.RowPitch;
+                for (int x = 0; x < r.Width; x += 2)
+                {
+                    double blue = 0, green = 0, red = 0, sum = 0;
+                    for (int i = 0; i < 4; i++)
+                    {
+                        var c = From(x + (i & 1), y + (i >> 1));
+                        if (c == null || c[3] == 0) continue;
+                        blue += c[0] * c[3]; green += c[1] * c[3]; red += c[2] * c[3]; sum += c[3];
+                    }
+                    if (sum == 0) continue;
+                    blue /= sum; green /= sum; red /= sum;
+                    line[x] = Mix(line[x], 128 - 0.1006 * red - 0.3386 * green + 0.4392 * blue, sum / 1020);
+                    line[x + 1] = Mix(line[x + 1], 128 + 0.4392 * red - 0.3989 * green - 0.0403 * blue, sum / 1020);
+                }
+            }
+        }
+        finally { gpu.Unmap(under); gpu.Unmap(top); }
+        gpu.CopyPart(target, r.Left, r.Top, under, new RECT(0, 0, r.Width, r.Height));
+    }
+
     /// <summary>Lets go of one texture that's about to be destroyed.</summary>
     public void Forget(nint texture)
     {
@@ -137,6 +277,8 @@ public sealed unsafe class Scaler(Gpu gpu, int outWidth, int outHeight, int inCo
         outputs.Clear(); overs.Clear();
         Com.Release(ref processor);
         Com.Release(ref enumerator);
+        Com.Release(ref spot);
+        Com.Release(ref upper);
     }
 
     public void Dispose() => Reset();

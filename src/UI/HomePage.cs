@@ -51,6 +51,8 @@ sealed class HomePage(MainWindow window, ClipStore store) : ClipCanvas(window, s
               : Banner(g, y, pad, w, $"Encore {v} is out. The replay starts over when it updates.", "Update", Update, Theme.Accent, Glyphs.Download);
         }
 
+        if (Program.Card == "AMD" && !set.AmdNoted) y = AmdNote(g, y, pad, w);
+
         int half = (w - gap) / 2, h = S(266);
         Replay(g, new Rectangle(pad, y, half, h), s, set, alive);
         Recorder(g, new Rectangle(pad + half + gap, y, w - half - gap, h), s, set, alive);
@@ -95,6 +97,20 @@ sealed class HomePage(MainWindow window, ClipStore store) : ClipCanvas(window, s
         }
         Write(g, text, Theme.Body, Theme.TextMain, new Rectangle(r.X + S(50), r.Y, r.Width - S(190), r.Height));
         if (button != null) { int bw = ButtonWidth(button); Button(g, "banner", new Rectangle(r.Right - bw - S(10), r.Y + S(9), bw, S(34)), button, click!, Look.Primary); }
+        return r.Bottom + S(16);
+    }
+
+    /// <summary>Encore was made on a PC with an Nvidia card. Whoever has the other version should know, until they've read it.</summary>
+    int AmdNote(Graphics g, int y, int x, int w)
+    {
+        var r = new Rectangle(x, y, w, S(68));
+        Theme.Fill(g, Theme.Mix(Theme.Card, Theme.Warning, 0.13f), r, S(12));
+        Glyph(g, Glyphs.Warning, Theme.Warning, new Rectangle(r.X + S(14), r.Y, S(24), r.Height));
+        int got = ButtonWidth("Got it"), tell = ButtonWidth("Report a problem"), right = r.Right - S(10), text = right - got - tell - S(8) - S(14) - (r.X + S(50));
+        Write(g, "The AMD version isn't really tested yet", Theme.Strong, Theme.TextMain, new Rectangle(r.X + S(50), r.Y + S(13), text, S(22)));
+        Write(g, "Check your first clips before you count on it", Theme.Small, Theme.Text2, new Rectangle(r.X + S(50), r.Y + S(34), text, S(20)));
+        Button(g, "amd-ok", new Rectangle(right - got, r.Y + S(17), got, S(34)), "Got it", () => Window.Link.Set(a => a.AmdNoted = true), Look.Primary);
+        Button(g, "amd-tell", new Rectangle(right - got - S(8) - tell, r.Y + S(17), tell, S(34)), "Report a problem", () => Start(Updates.Issues), tip: "Opens Encore's page on GitHub");
         return r.Bottom + S(16);
     }
 

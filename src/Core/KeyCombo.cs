@@ -4,7 +4,7 @@ using System.Text;
 namespace Encore.Core;
 
 /// <summary>What a key can do.</summary>
-public enum Command { SaveReplay, Record, Pause, Screenshot, MuteMic, ReplayOnOff, SaveOther, RecordOther }
+public enum Command { SaveReplay, Record, Pause, Screenshot, MuteMic, ReplayOnOff, SaveOther, RecordOther, PerfOverlay }
 
 /// <summary>A key or mouse button, with Ctrl, Alt, Shift or Win held.</summary>
 public readonly record struct KeyCombo(uint Mods, uint Key)
@@ -18,7 +18,7 @@ public readonly record struct KeyCombo(uint Mods, uint Key)
     {
         [Command.SaveReplay] = "Ctrl+F10", [Command.Record] = "Ctrl+F9", [Command.Pause] = "Ctrl+F8",
         [Command.Screenshot] = "Ctrl+F11", [Command.MuteMic] = "Ctrl+F7", [Command.ReplayOnOff] = "",
-        [Command.SaveOther] = "Alt+F11", [Command.RecordOther] = "Alt+F8",
+        [Command.SaveOther] = "Alt+F11", [Command.RecordOther] = "Alt+F8", [Command.PerfOverlay] = "Ctrl+F6",
     };
 
     static readonly Dictionary<uint, string> Special = new()

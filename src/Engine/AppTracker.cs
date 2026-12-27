@@ -37,17 +37,20 @@ public sealed class AppTracker : IDisposable
     }
 
     /// <summary>The game that has the keyboard right now, and the monitor it's on.</summary>
-    public sealed record InFront(nint Window, string Device);
-    volatile InFront? front;
-    volatile bool wantFront;
+    public sealed record InFront(nint Window, string Device, uint Pid = 0);
+    volatile InFront? front, shown;
+    volatile bool wantFront, wantShown;
     /// <summary>Null when it isn't a game, or nobody wants to know. Up to half a second old.</summary>
     public InFront? Front => front;
     public bool WantFront { set => wantFront = value; }
+    /// <summary>The game being played. Also while you're busy on another monitor, as long as nothing covers it.</summary>
+    public InFront? Shown => shown;
+    public bool WantShown { set => wantShown = value; }
 
     static readonly uint Me = (uint)Environment.ProcessId;
 
-    /// <summary>The program filling each monitor right now.</summary>
-    static Dictionary<string, AppId> Look()
+    /// <summary>The program filling each monitor right now. windows: gets the window it does that with.</summary>
+    static Dictionary<string, AppId> Look(Dictionary<string, nint>? windows = null)
     {
         var found = new Dictionary<string, AppId>();
         var monitors = Monitors.Current;
@@ -70,7 +73,7 @@ public sealed class AppTracker : IDisposable
             bool fills = full || zoomed || area >= 0.93 * b.Width * b.Height;
             if (!fills && h != front) return true;   // a window in the corner only counts if it's a game being played
 
-            if (Whose(h, full && !zoomed) is { } app && (fills || app.Game)) found[m.Device] = app;
+            if (Whose(h, full && !zoomed, out uint _) is { } app && (fills || app.Game)) { found[m.Device] = app; if (windows != null) windows[m.Device] = h; }
             return true;
         }, 0);
         foreach (var m in monitors) found.TryAdd(m.Device, AppId.Desktop);
@@ -78,32 +81,58 @@ public sealed class AppTracker : IDisposable
     }
 
     /// <summary>The program a window belongs to. fullscreen: it covers the taskbar too. Null for parts of Windows and for Encore.</summary>
-    static AppId? Whose(nint h, bool fullscreen)
+    static AppId? Whose(nint h, bool fullscreen, out uint program)
     {
+        program = 0;
         var cls = Win32.ClassName(h);
         if (SkipClasses.Contains(cls) || Win32.IsCloaked(h)) return null;
         Win32.GetWindowThreadProcessId(h, out uint pid);
         if (pid == Me) return null;
         if (cls == "ApplicationFrameWindow") Win32.EnumChildWindows(h, (c, _) => { Win32.GetWindowThreadProcessId(c, out uint p); if (p != pid) { pid = p; return false; } return true; }, 0);
+        program = pid;
         return Win32.ExePath(pid) is { } exe ? AppNames.Of(exe, Win32.Title(h), cls, fullscreen) : null;
     }
 
-    static InFront? Playing()
+#if SELFTEST
+    /// <summary>For tests: the first window with this title counts as the game being played.</summary>
+    public static string? PretendGame = Environment.GetEnvironmentVariable("ENCORE_GAME");
+    static InFront? Pretended()
     {
+        InFront? it = null;
+        Win32.EnumWindows((h, _) =>
+        {
+            if (Win32.Title(h) != PretendGame || !Win32.IsWindowVisible(h)) return true;
+            Win32.GetWindowThreadProcessId(h, out uint pid);
+            if (Monitors.Current.FirstOrDefault(m => m.Handle == Win32.MonitorFromWindow(h, 2)) is { } m) it = new(h, m.Device, pid);
+            return it == null;
+        }, 0);
+        return it;
+    }
+#endif
+
+    /// <summary>Asks Windows right now. Null if it isn't a game.</summary>
+    public static InFront? Playing()
+    {
+#if SELFTEST
+        if (PretendGame is { Length: > 0 }) return Pretended();
+#endif
         var h = Win32.GetForegroundWindow();
         if (h == 0 || !Win32.IsWindowVisible(h) || Win32.IsIconic(h) || !Win32.GetWindowRect(h, out var r)) return null;
         var on = Win32.MonitorFromWindow(h, 2);
         if (Monitors.Current.FirstOrDefault(m => m.Handle == on) is not { } m) return null;
         var b = m.Bounds;
         bool full = r.Left <= b.Left && r.Top <= b.Top && r.Right >= b.Right && r.Bottom >= b.Bottom && !Win32.IsZoomed(h);
-        return Whose(h, full) is { Game: true } ? new(h, m.Device) : null;
+        return Whose(h, full, out uint pid) is { Game: true } ? new(h, m.Device, pid) : null;
     }
 
     void Sample()
     {
         var now = Clock.Now;
-        var apps = Look();
-        front = wantFront ? Playing() : null;
+        var windows = wantShown ? new Dictionary<string, nint>() : null;
+        var apps = Look(windows);
+        var game = wantFront || wantShown ? Playing() : null;
+        front = wantFront ? game : null;
+        shown = windows == null ? null : game ?? (shown is { } s && windows.GetValueOrDefault(s.Device) == s.Window ? s : null);
         lock (gate)
             foreach (var (device, app) in apps)
             {

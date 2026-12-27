@@ -10,7 +10,7 @@ using Encore.Interop;
 namespace Encore.UI;
 
 /// <summary>Everything that can be chosen. Changes count right away, there's no save button.</summary>
-sealed class SettingsPage : Canvas
+sealed partial class SettingsPage : Canvas
 {
     readonly MainWindow window;
     List<MonitorInfo> monitors = [];
@@ -37,17 +37,18 @@ sealed class SettingsPage : Canvas
             if (!test.Recording && !test.Playing) ticking.Stop();
             Invalidate(testing);
         };
+        meter.Tick += (_, _) => { if (Visible) Measure(); else Watch(false); };
     }
 
     protected override void OnVisibleChanged(EventArgs e)
     {
         base.OnVisibleChanged(e);
-        if (!Visible) test.Dispose();
+        if (!Visible) { test.Dispose(); Watch(false); }
     }
 
     protected override void Dispose(bool disposing)
     {
-        if (disposing) { test.Dispose(); ticking.Dispose(); }
+        if (disposing) { test.Dispose(); ticking.Dispose(); meter.Dispose(); scene?.Dispose(); numbers?.Dispose(); if (!reading) sensors.Dispose(); }
         base.Dispose(disposing);
     }
 
@@ -157,6 +158,9 @@ sealed class SettingsPage : Canvas
         }
         y += S(28);
 
+        Performance(g, s);
+        y += S(28);
+
         Section(g, "Where clips go", 0, S(RowHeight) * (apart ? 5 : 2));
         var seg = new[] { "All together", "Separate" };
         int sw = SegmentsWidth(seg);
@@ -204,7 +208,7 @@ sealed class SettingsPage : Canvas
         }
         y += S(24);
 
-        Write(g, $"Encore {Application.ProductVersion.Split('+')[0]}", Theme.Small, Theme.Text3, new Rectangle(x, y, S(200), S(34)));
+        Write(g, $"Encore {Updates.Current} ({Program.Card})", Theme.Small, Theme.Text3, new Rectangle(x, y, S(200), S(34)));
         int bx = x + width;
         Button(g, "quit", new Rectangle(bx -= ButtonWidth("Quit Encore"), y, ButtonWidth("Quit Encore"), S(34)), "Quit Encore", () => Ask("Quit Encore?", "Instant Replay stops until you start Encore again.", ("Cancel", Encore.UI.Look.Normal, null), ("Quit", Encore.UI.Look.Red, window.Quit)), Encore.UI.Look.Quiet, enabled: window.Link.Alive);
         Button(g, "log", new Rectangle(bx -= ButtonWidth("Open the log") + S(6), y, ButtonWidth("Open the log"), S(34)), "Open the log", () => ClipCanvas.Start(Paths.LogFile), Encore.UI.Look.Quiet);

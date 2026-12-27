@@ -50,7 +50,7 @@ public static class Updates
     static string Files => Downloads;
 #endif
     const string Releases = "https://api.github.com/repos/ItsTHNDR/Encore/releases/latest", Downloads = "https://github.com/ItsTHNDR/Encore/releases/download/";
-    public const string Page = "https://github.com/ItsTHNDR/Encore/releases/latest";
+    public const string Page = "https://github.com/ItsTHNDR/Encore/releases/latest", Issues = "https://github.com/ItsTHNDR/Encore/issues";
     /// <summary>The problem that trying again doesn't help with.</summary>
     public const string ByHand = "Encore can't change its own file where it is, so get the new one from GitHub";
 
@@ -151,11 +151,11 @@ public static class Updates
         if (!Version.TryParse(version, out _)) throw new FormatException(version);
         foreach (var f in r.GetProperty("assets").EnumerateArray())
         {
-            if (f.GetProperty("name").GetString() != "Encore.exe") continue;
+            if (f.GetProperty("name").GetString() != Program.Download) continue;   // the one for AMD cards updates to the next one for AMD cards
             var sum = f.TryGetProperty("digest", out var d) ? d.GetString() ?? "" : "";
             return new() { Version = version, Url = f.GetProperty("browser_download_url").GetString()!, Size = f.GetProperty("size").GetInt64(), Sha256 = sum.StartsWith("sha256:") ? sum[7..] : "" };
         }
-        throw new InvalidDataException($"Encore {version} has no download yet");
+        throw new InvalidDataException($"Encore {version} has no download for {Program.Card} cards yet");
     }
 
     // ---- step 2: get it ----
@@ -198,6 +198,7 @@ public static class Updates
             if (!Convert.ToHexString(sum.GetHashAndReset()).Equals(n.Sha256, StringComparison.OrdinalIgnoreCase)) throw new InvalidDataException("The download is damaged");
             var v = FileVersionInfo.GetVersionInfo(part);
             if (v.ProductName != Program.AppName || v.ProductVersion?.Split('+')[0] != n.Version) throw new InvalidDataException("The download isn't the version it should be");
+            if (v.FileDescription?.Contains("AMD") != (Program.Card == "AMD")) throw new InvalidDataException("The download is the one for other graphics cards");
             File.Move(part, Fresh, true);
             Keep(n);
             Log.Write($"Encore {n.Version} is here");

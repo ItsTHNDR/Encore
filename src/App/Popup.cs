@@ -3,7 +3,6 @@ using System.Drawing.Imaging;
 using System.Runtime.InteropServices;
 using Encore.Capture;
 using Encore.Engine;
-using Encore.Interop;
 using Encore.UI;
 
 namespace Encore.App;
@@ -12,41 +11,31 @@ namespace Encore.App;
 /// The little card that slides in at the top right ("Replay saved"). Clicks go straight through it, it never takes the
 /// keyboard, and it's left out of recordings.
 /// </summary>
-public sealed unsafe class Popup : NativeWindow, IDisposable
+public sealed class Popup : IDisposable
 {
-    [StructLayout(LayoutKind.Sequential)] struct Blend { public byte Op, Flags, Alpha, Format; }
-    [DllImport("user32.dll", SetLastError = true)] static extern bool UpdateLayeredWindow(nint hwnd, nint dc, Win32.POINT* at, Size* size, nint src, Win32.POINT* from, uint key, Blend* blend, uint flags);
-    [DllImport("gdi32.dll")] static extern nint CreateCompatibleDC(nint dc);
-    [DllImport("gdi32.dll")] static extern bool DeleteDC(nint dc);
-    [DllImport("gdi32.dll")] static extern nint SelectObject(nint dc, nint o);
-    [DllImport("gdi32.dll")] static extern bool DeleteObject(nint o);
-    [DllImport("user32.dll")] static extern uint GetDpiForWindow(nint hwnd);
     [DllImport("shcore.dll")] static extern int GetDpiForMonitor(nint monitor, int type, out uint x, out uint y);
 
     readonly System.Windows.Forms.Timer timer = new() { Interval = 15 };
+    readonly Layer layer = new("Encore popup");
     Bitmap? card;
     Point home;
     int slide;
     long shownAt, lasts;
-    bool visible;
 
-    /// <summary>Whether Windows agreed to leave it out of recordings.</summary>
-    public bool Hidden { get; private set; }
+    /// <summary>Its window while it's on screen, else 0. From any thread.</summary>
+    public nint Window => window;
+    volatile nint window;
+
+#if SELFTEST
+    /// <summary>For tests: so faint that nobody notices.</summary>
+    public static double Strength = 1;
+#endif
 
     public Popup() => timer.Tick += (_, _) => Step();
 
-    void Ensure()
-    {
-        if (Handle != 0) return;
-        // Popup, always on top, see-through, click-through, not in alt-tab, never active
-        CreateHandle(new CreateParams { Caption = "Encore popup", Style = unchecked((int)0x80000000), ExStyle = 0x8 | 0x80000 | 0x20 | 0x80 | 0x08000000 });
-        Hidden = Win32.SetWindowDisplayAffinity(Handle, 0x11);
-        if (!Hidden) Core.Log.Write($"Popups will show up in clips ({Marshal.GetLastPInvokeError()})");
-    }
-
     public void Show(Notice n)
     {
-        Ensure();
+        layer.Ensure();
         var m = Monitors.Current.FirstOrDefault(x => x.Primary) ?? Monitors.Current.FirstOrDefault();
         if (m == null) return;
         GetDpiForMonitor(m.Handle, 0, out uint dpi, out _);
@@ -58,33 +47,23 @@ public sealed unsafe class Popup : NativeWindow, IDisposable
         slide = (int)(26 * k);
         lasts = n.Kind is NoticeKind.Problem or NoticeKind.Tray or NoticeKind.Updated ? 5 * Core.Clock.Second : 26 * Core.Clock.Second / 10;
         shownAt = Core.Clock.Now;
-        visible = true;
+        window = layer.Handle;
         Step();
-        Win32.SetWindowPos(Handle, -1, 0, 0, 0, 0, 0x1 | 0x2 | 0x10 | 0x40);   // back on top, shown, not activated
+        layer.Raise();
         timer.Start();
     }
 
     void Step()
     {
-        if (!visible || card == null) { timer.Stop(); return; }
+        if (card == null) { timer.Stop(); return; }
         double t = (Core.Clock.Now - shownAt) / 1e7, end = lasts / 1e7;
         double a = t < 0.18 ? 1 - Math.Pow(1 - t / 0.18, 3) : t > end ? Math.Max(0, 1 - (t - end) / 0.25) : 1;
-        Put(new Point(home.X + (int)(slide * (1 - Math.Min(1, a))), home.Y), (byte)(255 * a));
-        if (t > end + 0.25) { visible = false; timer.Stop(); Win32.ShowWindow(Handle, 0); card.Dispose(); card = null; }
-    }
-
-    void Put(Point at, byte alpha)
-    {
-        nint dc = CreateCompatibleDC(0), bmp = card!.GetHbitmap(Color.FromArgb(0)), old = SelectObject(dc, bmp);
-        try
-        {
-            var p = new Win32.POINT { X = at.X, Y = at.Y };
-            var from = new Win32.POINT();
-            var size = card.Size;
-            var blend = new Blend { Alpha = alpha, Format = 1 };
-            UpdateLayeredWindow(Handle, 0, &p, &size, dc, &from, 0, &blend, 2);
-        }
-        finally { SelectObject(dc, old); DeleteObject(bmp); DeleteDC(dc); }
+        var at = new Point(home.X + (int)(slide * (1 - Math.Min(1, a))), home.Y);
+#if SELFTEST
+        a *= Strength;
+#endif
+        layer.Put(card, at, (byte)(255 * a));
+        if (t > end + 0.25) { window = 0; timer.Stop(); layer.Hide(); card.Dispose(); card = null; }
     }
 
     public static Bitmap Draw(Notice n, float k)
@@ -100,6 +79,8 @@ public sealed unsafe class Popup : NativeWindow, IDisposable
             NoticeKind.MicOn => (Glyphs.Mic, Theme.Good),
             NoticeKind.ReplayOn => (Glyphs.Replay, Theme.Accent),
             NoticeKind.ReplayOff => (Glyphs.Replay, Theme.Text3),
+            NoticeKind.PerfOn => (Glyphs.Speed, Theme.Accent),
+            NoticeKind.PerfOff => (Glyphs.Speed, Theme.Text3),
             NoticeKind.Tray => (Glyphs.Replay, Theme.Accent),
             NoticeKind.Updating => (Glyphs.Download, Theme.Accent),
             NoticeKind.Updated => (Glyphs.Check, Theme.Good),
@@ -133,5 +114,5 @@ public sealed unsafe class Popup : NativeWindow, IDisposable
         return bmp;
     }
 
-    public void Dispose() { timer.Dispose(); card?.Dispose(); if (Handle != 0) DestroyHandle(); }
+    public void Dispose() { timer.Dispose(); card?.Dispose(); layer.Dispose(); }
 }

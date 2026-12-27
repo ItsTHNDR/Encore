@@ -44,7 +44,12 @@ public sealed class Hotkeys : NativeWindow, IDisposable
                 keys[c] = k;
                 if (off || k.IsMouse) continue;
                 if (Win32.RegisterHotKey(Handle, (int)c + 1, k.Mods | 0x4000, k.Key)) registered.Add(c);
-                else { taken.Add(c.ToString()); Log.Write($"{k} for {c} is already used by another program ({Marshal.GetLastPInvokeError()})"); }
+                else
+                {
+                    int why = Marshal.GetLastPInvokeError();
+                    taken.Add(c.ToString());
+                    if (!Taken.Contains(c.ToString())) Log.Write($"{k} for {c} is already used by another program ({why})");   // once, not every time it's tried again
+                }
             }
             Taken = [.. taken];
         }

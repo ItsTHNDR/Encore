@@ -20,6 +20,19 @@ public sealed record VideoSettings(int Fps = 60, Quality Quality = Quality.High,
         kbps = (int)(kbps * Math.Pow(load, 0.8) * (hevc ? 0.7 : 1));
         return new EncoderConfig(w, h, Fps, hevc, hevc ? q + 2 : q, Math.Clamp(kbps, 4_000, hevc ? 400_000 : 240_000));
     }
+
+    /// <summary>The same, and what comes closest in case the card can't do that: the other format, then a smaller picture.</summary>
+    public IEnumerable<EncoderConfig> Choices(int width, int height)
+    {
+        var best = For(width, height);
+        yield return best;
+        yield return (this with { Hevc = !best.Hevc }).For(width, height);
+        foreach (var (w, h) in new[] { (4096, 2160), (1920, 1080) })
+        {
+            double fits = Math.Min(1, Math.Min((double)w / best.Width, (double)h / best.Height));
+            yield return (this with { Hevc = false, MaxHeight = (int)(Math.Min(best.Width, best.Height) * fits) }).For(width, height);
+        }
+    }
 }
 
 /// <summary>Gets every finished video frame of a monitor. Called from the encoder's own thread, one at a time.</summary>
@@ -40,6 +53,7 @@ public sealed unsafe class VideoPipeline : IDisposable
     readonly ManualResetEvent stop = new(false);
     readonly AutoResetEvent retry = new(false);
     volatile bool wantKey;
+    bool hurry;   // the card is too slow to make the frames look their best
     long lastFrame = Clock.Now, lastTry = Clock.Now;
 
     public string Device { get; }
@@ -78,6 +92,7 @@ public sealed unsafe class VideoPipeline : IDisposable
             long began = Clock.Now;
             Interlocked.Exchange(ref lastTry, began);
             try { Film(); }
+            catch (OtherCard) { continue; }
             catch (Exception e)
             {
                 Problem = e is NativeError n && Dxgi.IsDeviceLost(n.Code) ? "The graphics driver restarted" : e.Message;
@@ -107,7 +122,6 @@ public sealed unsafe class VideoPipeline : IDisposable
     void Film(Gpu gpu, MonitorInfo monitor)
     {
         gpu.RaisePriority();
-        var config = settings.For(monitor.DesktopWidth, monitor.DesktopHeight);
         VideoFormat? format = null;
         void Done(byte* d, int n, long time, bool key)
         {
@@ -117,16 +131,17 @@ public sealed unsafe class VideoPipeline : IDisposable
             Problem = null;
             Interlocked.Exchange(ref lastFrame, Clock.Now);
         }
-        using var encoder = new NvEncoder(gpu, config, Done);
+        using var encoder = VideoEncoder.Open(gpu, settings.Choices(monitor.DesktopWidth, monitor.DesktopHeight).Select(c => hurry ? c with { Preset = 1 } : c), Done);
+        var config = encoder.Settings;
         Format = format = new VideoFormat(config.Width, config.Height, config.Fps, config.Hevc, encoder.Header);
         using var scaler = new Scaler(gpu, config.Width, config.Height, Dxgi.RgbFull709, Dxgi.YuvStudio709);
         long period = Clock.Second / config.Fps;
         using var screen = new ScreenView(gpu, monitor, settings.Cursor, period / 2);
-        Log.Write($"Video {Device} ({monitor.Name}): {config.Width}x{config.Height} at {config.Fps} fps, {(config.Hevc ? "HEVC" : "H.264")}, up to {config.MaxKbps / 1000} Mbps, on {gpu.Name}");
+        Log.Write($"Video {Device} ({monitor.Name}): {config.Width}x{config.Height} at {config.Fps} fps, {(config.Hevc ? "HEVC" : "H.264")}, up to {config.MaxKbps / 1000} Mbps, on {gpu.Name} with {encoder.Name}");
         Loop(gpu, encoder, scaler, screen, monitor, config);
     }
 
-    void Loop(Gpu gpu, NvEncoder encoder, Scaler scaler, ScreenView screen, MonitorInfo monitor, EncoderConfig config)
+    void Loop(Gpu gpu, VideoEncoder encoder, Scaler scaler, ScreenView screen, MonitorInfo monitor, EncoderConfig config)
     {
         using var timer = new Timer100ns();
         bool any = false;
@@ -141,7 +156,8 @@ public sealed unsafe class VideoPipeline : IDisposable
         // Frame numbers count from the start of the clock, so every monitor and every restart lands on the same grid
         long i = Clock.Now * config.Fps / Clock.Second + 1;
         long sinceKey = long.MaxValue / 2, began = Clock.Now, lastCheck = Clock.Now;
-        int keyEvery = config.Fps * 2;
+        int keyEvery = config.Fps * 2, behind = 0;
+        long skipped = Skipped;
         while (!stop.WaitOne(0))
         {
             long due = i * Clock.Second / config.Fps;
@@ -169,6 +185,15 @@ public sealed unsafe class VideoPipeline : IDisposable
                 if (m == null || m.Handle != monitor.Handle || m.DesktopWidth != monitor.DesktopWidth || m.DesktopHeight != monitor.DesktopHeight)
                 {
                     Log.Write($"Video {Device}: the monitor changed, starting over");
+                    return;
+                }
+                // Leaving out a few frames every second, ten seconds long: that's not the game being busy, that's an encoder that's too slow
+                behind = Skipped - skipped > config.Fps / 30 ? behind + 1 : 0;
+                skipped = Skipped;
+                if (behind >= 10 && !hurry && encoder is MfEncoder)
+                {
+                    Log.Write($"Video {Device}: {encoder.Name} can't keep up, using its fastest setting");
+                    hurry = true;
                     return;
                 }
             }

@@ -6,7 +6,7 @@ using Encore.Media;
 
 namespace Encore.Engine;
 
-public enum NoticeKind { Saving, ReplaySaved, RecordingStarted, RecordingPaused, RecordingResumed, RecordingSaved, Screenshot, MicMuted, MicOn, ReplayOn, ReplayOff, Tray, Updating, Updated, Problem }
+public enum NoticeKind { Saving, ReplaySaved, RecordingStarted, RecordingPaused, RecordingResumed, RecordingSaved, Screenshot, MicMuted, MicOn, ReplayOn, ReplayOff, PerfOn, PerfOff, Tray, Updating, Updated, Problem }
 
 /// <summary>Something the user should see for a moment.</summary>
 public sealed record Notice(NoticeKind Kind, string Title, string Detail = "", string? Path = null);
@@ -15,6 +15,8 @@ public sealed record Notice(NoticeKind Kind, string Title, string Detail = "", s
 public sealed class EngineStatus
 {
     public bool ReplayOn { get; set; }
+    /// <summary>The performance overlay is on.</summary>
+    public bool PerfOn { get; set; }
     public double ReplaySeconds { get; set; }
     public double ReplayLimit { get; set; }
     public long MemoryBytes { get; set; }
@@ -143,6 +145,8 @@ public sealed class RecordingEngine : IDisposable
     readonly AutoResetEvent nudge = new(false);
     readonly AppTracker tracker = new();
     readonly KeyWatch pressed;
+    /// <summary>Knows which game is being played.</summary>
+    public AppTracker Apps => tracker;
     volatile Channel[] channels = [];
     volatile AudioEngine? audio;
     volatile AppSettings settings;

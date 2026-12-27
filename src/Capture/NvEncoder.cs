@@ -4,28 +4,8 @@ using Encore.Interop;
 
 namespace Encore.Capture;
 
-/// <summary>What to encode. Quality is the "constant quality" number: lower looks better and takes more space.</summary>
-public sealed record EncoderConfig(int Width, int Height, int Fps, bool Hevc, int Quality, int MaxKbps)
-{
-    public int FpsDen { get; init; } = 1;
-    /// <summary>Set for a fixed size (exports that must fit a limit). 0 = quality decides.</summary>
-    public int AverageKbps { get; init; }
-    public int BFrames { get; init; }
-    /// <summary>1 = fastest, 7 = best.</summary>
-    public int Preset { get; init; } = 4;
-    public int Lookahead { get; init; }
-    public bool TwoPass { get; init; }
-    public bool Spread { get; init; } = true;
-}
-
-/// <summary>One finished video frame, still in the encoder's own format (start codes between the pieces).</summary>
-public unsafe delegate void EncodedFrame(byte* data, int size, long pts, bool key);
-
-/// <summary>
-/// The Nvidia card's video encoder, driven directly. The capture thread draws into a texture from here and submits it;
-/// a second thread waits for finished frames, so a busy card never makes the capture thread late.
-/// </summary>
-public sealed unsafe class NvEncoder : IDisposable
+/// <summary>The Nvidia card's video encoder, driven directly.</summary>
+public sealed unsafe class NvEncoder : VideoEncoder
 {
     const uint Api = 12 | 1 << 24;   // 12.1: works on every driver since early 2023
     static uint Ver(uint v, bool ext = false) => Api | v << 16 | 0x7u << 28 | (ext ? 1u << 31 : 0);
@@ -154,10 +134,6 @@ public sealed unsafe class NvEncoder : IDisposable
     volatile Exception? failure;
     volatile bool closing, stuck;
 
-    /// <summary>Codec setup data every player needs first (SPS/PPS), with start codes.</summary>
-    public byte[] Header { get; }
-    public EncoderConfig Settings => cfg;
-
     public static bool Available
     {
         get { try { uint v; return NvEncodeAPIGetMaxSupportedVersion(&v) == 0 && v >= (12 << 4 | 1); } catch { return false; } }
@@ -167,10 +143,10 @@ public sealed unsafe class NvEncoder : IDisposable
 
     readonly Gpu gpu;
 
-    public NvEncoder(Gpu gpu, EncoderConfig config, EncodedFrame onFrame, int inputCount = 4)
+    public NvEncoder(Gpu gpu, EncoderConfig config, EncodedFrame onFrame, int inputCount = 4) : base(config)
     {
         this.gpu = gpu;
-        cfg = config; sink = onFrame;
+        cfg = config; sink = onFrame; Name = "NVENC";
         // With B-frames or lookahead the encoder sits on this many frames. Asking for one of those would block for good.
         int extra = config.BFrames + config.Lookahead;
         delay = extra == 0 ? 0 : extra + 3;
@@ -281,8 +257,7 @@ public sealed unsafe class NvEncoder : IDisposable
         }
     }
 
-    /// <summary>A texture to draw the next picture into. Null if the card is so far behind that none is free.</summary>
-    public nint NextTexture(int waitMs = 50)
+    public override nint NextTexture(int waitMs = 50)
     {
         long until = Environment.TickCount64 + waitMs;
         while (true)
@@ -305,8 +280,7 @@ public sealed unsafe class NvEncoder : IDisposable
         }
     }
 
-    /// <summary>Encodes the current picture (again, if nothing new was drawn). False = the card is too busy, frame skipped.</summary>
-    public bool Encode(long pts, bool key, int waitMs = 50)
+    public override bool Encode(long pts, bool key, int waitMs = 50)
     {
         if (failure is { } f) throw f;
         if (current == null) return false;
@@ -332,8 +306,7 @@ public sealed unsafe class NvEncoder : IDisposable
         return true;
     }
 
-    /// <summary>No more frames: push out what's left and wait for it.</summary>
-    public void Finish()
+    public override void Finish()
     {
         var p = new PicParams { Version = Ver(6, true), Flags = 8, Event = end?.SafeWaitHandle.DangerousGetHandle() ?? 0 };
         int st = ((delegate* unmanaged<nint, PicParams*, int>)Fn(16))(session, &p);
@@ -361,8 +334,6 @@ public sealed unsafe class NvEncoder : IDisposable
     }
 
 #if SELFTEST
-    /// <summary>Tests can act as if the card never finished a frame.</summary>
-    public static volatile bool Silent;
     static bool Came(AutoResetEvent done) { if (!Silent) return done.WaitOne(250); Thread.Sleep(250); return false; }
 #else
     static bool Came(AutoResetEvent done) => done.WaitOne(250);
@@ -392,7 +363,7 @@ public sealed unsafe class NvEncoder : IDisposable
         finally { NativeMemory.Free(l); }
     }
 
-    public void Dispose()
+    public override void Dispose()
     {
         closing = true;
         if (!busy.IsAddingCompleted) busy.CompleteAdding();

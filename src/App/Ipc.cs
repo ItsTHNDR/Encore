@@ -157,8 +157,9 @@ public static class Ipc
         readonly SemaphoreSlim one = new(1);
         NamedPipeClientStream? pipe;
         StreamReader? reader;
+        volatile bool gone;
 
-        /// <summary>Null when there's no engine to answer.</summary>
+        /// <summary>Null when there's no engine to answer. Closed while something is on its way: null as well.</summary>
         public async Task<Answer?> Send(Ask ask, int timeout = 3000)
         {
             await one.WaitAsync();
@@ -168,15 +169,18 @@ public static class Ipc
                 for (int go = 0; go < 2; go++)
                     try
                     {
-                        if (pipe is not { IsConnected: true })
+                        if (gone) return null;
+                        var (to, from) = (pipe, reader);
+                        if (to is not { IsConnected: true } || from == null)
                         {
                             Drop();
-                            pipe = new NamedPipeClientStream(".", Pipe, PipeDirection.InOut, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
-                            await pipe.ConnectAsync(Math.Min(timeout, 1500), limit.Token);
-                            reader = new StreamReader(pipe, new UTF8Encoding(false), false, 4096, true);
+                            pipe = to = new NamedPipeClientStream(".", Pipe, PipeDirection.InOut, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+                            await to.ConnectAsync(Math.Min(timeout, 1500), limit.Token);
+                            if (gone) { to.Dispose(); return null; }   // closed right while it was connecting: the line would stay open and keep the engine waiting for a question
+                            reader = from = new StreamReader(to, new UTF8Encoding(false), false, 4096, true);
                         }
-                        await pipe.WriteAsync(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(ask, Json) + "\n"), limit.Token);
-                        if (await reader!.ReadLineAsync(limit.Token) is { } line) return JsonSerializer.Deserialize<Answer>(line, Json);
+                        await to.WriteAsync(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(ask, Json) + "\n"), limit.Token);
+                        if (await from.ReadLineAsync(limit.Token) is { } line) return JsonSerializer.Deserialize<Answer>(line, Json);
                         Drop();
                     }
                     catch (Exception e) when (e is IOException or TimeoutException or OperationCanceledException or UnauthorizedAccessException or JsonException or InvalidOperationException) { Drop(); if (e is not IOException) return null; }
@@ -186,6 +190,6 @@ public static class Ipc
         }
 
         void Drop() { reader?.Dispose(); reader = null; pipe?.Dispose(); pipe = null; }
-        public void Dispose() => Drop();
+        public void Dispose() { gone = true; Drop(); }
     }
 }

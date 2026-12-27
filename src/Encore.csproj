@@ -8,9 +8,15 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
+    <!-- There are two downloads: Encore.exe for Nvidia cards and, with -p:Card=AMD, Encore-AMD.exe. Everything is in both. It decides
+         which of them an update fetches, and which card goes first in a PC with several. -->
+    <Card Condition="'$(Card)' != 'AMD'">NVIDIA</Card>
     <AssemblyName>Encore</AssemblyName>
+    <AssemblyName Condition="'$(Card)' == 'AMD'">Encore-AMD</AssemblyName>
+    <AssemblyTitle Condition="'$(Card)' == 'AMD'">Encore (AMD)</AssemblyTitle>
+    <DefineConstants Condition="'$(Card)' == 'AMD'">$(DefineConstants);AMD</DefineConstants>
     <RootNamespace>Encore</RootNamespace>
-    <Version>0.1.3</Version>
+    <Version>0.1.4</Version>
     <Product>Encore</Product>
     <Description>Encore</Description>
     <!-- No designer: controls are built in code, so designer serialization hints don't apply -->

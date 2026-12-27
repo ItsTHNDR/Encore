@@ -66,7 +66,7 @@ public sealed class Link : IDisposable
             {
                 Status = s;
                 // Changed with a key or from the tray meanwhile
-                if (!Newer && (s.ReplayOn != Settings.ReplayOn || s.MicMuted != Settings.MicMuted) || !was || !known) await Refresh();
+                if (!Newer && (s.ReplayOn != Settings.ReplayOn || s.MicMuted != Settings.MicMuted || s.PerfOn != Settings.Perf.On) || !was || !known) await Refresh();
             }
             Changed?.Invoke();
         }

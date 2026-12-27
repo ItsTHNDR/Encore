@@ -14,6 +14,7 @@ sealed class KeysPage(MainWindow window) : Canvas
         (Command.Pause, "Pause or resume recording", "Only the Recorder. Instant Replay keeps going", Glyphs.Pause),
         (Command.Screenshot, "Screenshot", "The monitor your mouse is on", Glyphs.Camera),
         (Command.MuteMic, "Mute or unmute mic", "In replays and recordings. Discord still hears you", Glyphs.Mic),
+        (Command.PerfOverlay, "Performance overlay on or off", "FPS, temperatures and more in a corner of your game", Glyphs.Speed),
         (Command.ReplayOnOff, "Instant Replay on or off", "Good to leave empty, so it never goes off by accident", Glyphs.Power),
     ];
 

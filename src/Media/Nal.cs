@@ -48,6 +48,26 @@ public static unsafe class Nal
         return i;
     }
 
+    static int Kind(byte first, bool hevc) => hevc ? first >> 1 & 63 : first & 31;
+    /// <summary>Is a piece that starts like this part of a picture?</summary>
+    public static bool IsPicture(byte first, bool hevc) => Kind(first, hevc) is var k && (hevc ? k < 32 : k is >= 1 and <= 5);
+    /// <summary>...of a full picture, one a player can start at?</summary>
+    public static bool IsKey(byte first, bool hevc) => Kind(first, hevc) is var k && (hevc ? k is >= 16 and <= 23 : k == 5);
+    /// <summary>...or what a player has to know before it can start?</summary>
+    public static bool IsSetup(byte first, bool hevc) => Kind(first, hevc) is var k && (hevc ? k is >= 32 and <= 34 : k is 7 or 8);
+
+    /// <summary>What players have to know first, always in the same order and with long start codes, so two can be compared.</summary>
+    public static byte[] Setup(byte* p, List<(int At, int Length)> parts, bool hevc)
+    {
+        var o = new List<byte>();
+        foreach (var (at, n) in parts.Where(x => IsSetup(p[x.At], hevc)).OrderBy(x => Kind(p[x.At], hevc)))
+        {
+            o.AddRange([0, 0, 0, 1]);
+            o.AddRange(new ReadOnlySpan<byte>(p + at, n));
+        }
+        return [.. o];
+    }
+
     static List<byte[]> Parts(byte[] header)
     {
         var l = new List<byte[]>();
@@ -60,11 +80,13 @@ public static unsafe class Nal
     {
         var parts = Parts(header);
         var sps = parts.First(n => (n[0] & 31) == 7);
-        var pps = parts.First(n => (n[0] & 31) == 8);
-        var b = new List<byte> { 1, sps[1], sps[2], sps[3], 0xFF, 0xE1, (byte)(sps.Length >> 8), (byte)sps.Length };
-        b.AddRange(sps);
-        b.AddRange([1, (byte)(pps.Length >> 8), (byte)pps.Length]);
-        b.AddRange(pps);
+        var b = new List<byte> { 1, sps[1], sps[2], sps[3], 0xFF };
+        foreach (var (kind, mark) in new[] { (7, 0xE0), (8, 0) })
+        {
+            var all = parts.Where(n => (n[0] & 31) == kind).ToList();
+            b.Add((byte)(mark | all.Count));
+            foreach (var n in all) { b.AddRange([(byte)(n.Length >> 8), (byte)n.Length]); b.AddRange(n); }
+        }
         if (sps[1] is 100 or 110 or 122 or 144) b.AddRange([0xFD, 0xF8, 0xF8, 0]);   // 4:2:0, 8 bit
         return [.. b];
     }

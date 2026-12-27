@@ -1,11 +1,21 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using Encore.App;
+
+// Everything Encore uses is Windows' own or a driver's. Not whatever goes by that name in the downloads folder, next to Encore.exe.
+[assembly: DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
 
 namespace Encore;
 
 static class Program
 {
     public const string AppName = "Encore";
+    /// <summary>Which of the two downloads this is, and what it's called on GitHub.</summary>
+#if AMD
+    public const string Card = "AMD", Download = "Encore-AMD.exe";
+#else
+    public const string Card = "NVIDIA", Download = "Encore.exe";
+#endif
 
     [STAThread]
     static int Main(string[] args)

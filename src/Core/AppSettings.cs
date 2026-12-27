@@ -18,6 +18,43 @@ public sealed class VideoChoice
     public VideoSettings With(bool cursor) => new(Math.Clamp(Fps, 15, 240), Quality, MaxHeight, Hevc, cursor);
 }
 
+/// <summary>What the performance overlay can show.</summary>
+public enum PerfItem { Fps, Low, FrameTime, GpuUse, GpuTemp, GpuClock, GpuPower, Vram, CpuUse, CpuTemp, Ram, Time }
+public enum PerfSize { Small, Medium, Large }
+
+/// <summary>The numbers in a corner of the game while you play.</summary>
+public sealed class PerfChoice
+{
+    public bool On { get; set; }
+    /// <summary>Clips and screenshots have them too. Off: only you see them.</summary>
+    public bool InClips { get; set; }
+    public Corner Corner { get; set; } = Corner.TopLeft;
+    public List<PerfItem> Items { get; set; } = [PerfItem.Fps, PerfItem.Low, PerfItem.GpuUse, PerfItem.GpuTemp, PerfItem.Vram, PerfItem.CpuUse, PerfItem.CpuTemp];
+    public PerfSize Size { get; set; } = PerfSize.Medium;
+    /// <summary>All next to each other instead of below each other.</summary>
+    public bool Horizontal { get; set; }
+    /// <summary>Colors as #RRGGBB: of the names and units, and of the numbers.</summary>
+    public string TextColor { get; set; } = Text;
+    public string NumberColor { get; set; } = Number;
+    /// <summary>How dark it is behind them. 0: not at all, 1: the game doesn't shine through.</summary>
+    public double Background { get; set; } = 0.6;
+
+    public const string Text = "#B9A3FF", Number = "#FFFFFF";
+
+    public PerfChoice Fix()
+    {
+        Items = [.. (Items ?? []).Where(Enum.IsDefined).Distinct().Order()];
+        if (!Enum.IsDefined(Corner)) Corner = Corner.TopLeft;
+        if (!Enum.IsDefined(Size)) Size = PerfSize.Medium;
+        TextColor = Good(TextColor) ?? Text;
+        NumberColor = Good(NumberColor) ?? Number;
+        Background = double.IsFinite(Background) ? Math.Clamp(Background, 0, 1) : 0.6;
+        return this;
+    }
+
+    static string? Good(string? c) => c is ['#', _, _, _, _, _, _] && c[1..].All(char.IsAsciiHexDigit) ? c.ToUpperInvariant() : null;
+}
+
 /// <summary>Everything the user can choose.</summary>
 public sealed class AppSettings
 {
@@ -34,6 +71,7 @@ public sealed class AppSettings
     /// <summary>Clips of games show which keys and mouse buttons were pressed, in this corner unless it's moved in the editor.</summary>
     public bool Overlay { get; set; }
     public Corner OverlayCorner { get; set; } = Corner.BottomLeft;
+    public PerfChoice Perf { get; set; } = new();
 
     public bool Mic { get; set; } = true;
     public string? MicId { get; set; }
@@ -60,6 +98,8 @@ public sealed class AppSettings
     /// <summary>Look for a newer Encore at the start and once a day.</summary>
     public bool Updates { get; set; } = true;
     public string Theme { get; set; } = "Encore";
+    /// <summary>Read the note that the AMD version is new.</summary>
+    public bool AmdNoted { get; set; }
 
     public const double MaxMinutes = 20;
     public static string DefaultFolder => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyVideos), "Encore");
@@ -96,6 +136,7 @@ public sealed class AppSettings
         ReplayMinutes = double.IsFinite(ReplayMinutes) ? Math.Clamp(ReplayMinutes, 0.25, MaxMinutes) : 5;
         MicVolume = double.IsFinite(MicVolume) ? Math.Clamp(MicVolume, 0, 4) : 1;
         Main ??= new(); Others ??= new(); Keys ??= []; OldFolders ??= [];
+        Perf = (Perf ?? new()).Fix();
         Folder = Good(Folder) ?? DefaultFolder;
         ReplayFolder = Good(ReplayFolder); RecordingFolder = Good(RecordingFolder); ScreenshotFolder = Good(ScreenshotFolder);
         var now = this.Roots().ToHashSet(StringComparer.OrdinalIgnoreCase);

@@ -2,12 +2,13 @@ using System.Runtime.InteropServices;
 
 namespace Encore.Interop;
 
-/// <summary>The few pieces of Windows' Media Foundation used here: sound encoding, and reading clips back in the editor.</summary>
+/// <summary>The few pieces of Windows' Media Foundation used here: encoding sound and video, and reading clips back in the editor.</summary>
 public static unsafe class Mf
 {
     [DllImport("mfplat.dll")] static extern int MFStartup(uint version, uint flags);
     [DllImport("mfplat.dll")] static extern int MFCreateSample(nint* sample);
     [DllImport("mfplat.dll")] static extern int MFCreateMemoryBuffer(uint max, nint* buffer);
+    [DllImport("mfplat.dll")] static extern int MFCreateDXGISurfaceBuffer(Guid* iid, nint surface, uint slice, int bottomUp, nint* buffer);
     [DllImport("mfplat.dll")] static extern int MFCreateMediaType(nint* type);
     [DllImport("mfplat.dll")] static extern int MFCreateAttributes(nint* attributes, uint size);
 
@@ -26,15 +27,57 @@ public static unsafe class Mf
     public static readonly Guid BitsPerSample = new("f2deb57f-40fa-4764-aa33-ed4f2d1ff669"), BlockAlign = new("322de230-9eeb-43bd-ab7a-ff412251541d"), BytesPerSecond = new("1aab75c8-cfef-451c-ab95-ac034b8e1731");
     public static readonly Guid AacPayload = new("bfbabe79-7434-4d1c-94f0-72a3b9e17188"), AacProfile = new("7632f0e6-9538-4d61-acda-ea29c8c14456");
 
+    public static readonly Guid AverageBitRate = new("20332624-fb0d-4d9e-bd0d-cbf6786c102e"), Profile = new("ad76a80b-2d5c-4e0b-b375-64e520137036"), SequenceHeader = new("3c036de7-3ad0-4c9e-9216-ee6d6ac21cb3");
+    static readonly Guid Interlacing = new("e2724bb8-e676-4806-b4b2-a8d6efb44ccd"), PixelShape = new("c6376a1e-8d0a-4027-be45-6d9a0ad39bb6");
+    static readonly Guid Primaries = new("dbfbe4d7-0740-4ee0-8192-850ab0e21935"), Transfer = new("5fb0fce9-be5c-4935-a811-ec838f8eed93"), Matrix = new("3e23d450-2c75-4d25-a00e-b91670d12327"), Range = new("c21b8ee5-b956-4071-8daf-325edf5cab11");
+
     public static nint MediaType() { nint t = 0; Com.Check(MFCreateMediaType(&t), "MFCreateMediaType"); return t; }
     public static nint Attributes(uint size) { nint a = 0; Com.Check(MFCreateAttributes(&a, size), "MFCreateAttributes"); return a; }
 
     public static void Set(nint a, in Guid key, uint v) { fixed (Guid* k = &key) Com.Check(((delegate* unmanaged<nint, Guid*, uint, int>)Com.Vt(a)[21])(a, k, v), "SetUINT32"); }
     public static void Set64(nint a, in Guid key, ulong v) { fixed (Guid* k = &key) Com.Check(((delegate* unmanaged<nint, Guid*, ulong, int>)Com.Vt(a)[22])(a, k, v), "SetUINT64"); }
     public static void Set(nint a, in Guid key, in Guid v) { fixed (Guid* k = &key, g = &v) Com.Check(((delegate* unmanaged<nint, Guid*, Guid*, int>)Com.Vt(a)[24])(a, k, g), "SetGUID"); }
+    public static void Set(nint a, in Guid key, byte[] v) { fixed (Guid* k = &key) fixed (byte* b = v) Com.Check(((delegate* unmanaged<nint, Guid*, byte*, uint, int>)Com.Vt(a)[26])(a, k, b, (uint)v.Length), "SetBlob"); }
     public static void SetObject(nint a, in Guid key, nint v) { fixed (Guid* k = &key) Com.Check(((delegate* unmanaged<nint, Guid*, nint, int>)Com.Vt(a)[27])(a, k, v), "SetUnknown"); }
     public static uint Get(nint a, in Guid key, uint fallback = 0) { uint v; fixed (Guid* k = &key) return ((delegate* unmanaged<nint, Guid*, uint*, int>)Com.Vt(a)[7])(a, k, &v) < 0 ? fallback : v; }
     public static ulong Get64(nint a, in Guid key, ulong fallback = 0) { ulong v; fixed (Guid* k = &key) return ((delegate* unmanaged<nint, Guid*, ulong*, int>)Com.Vt(a)[8])(a, k, &v) < 0 ? fallback : v; }
+
+    /// <summary>Empty if it isn't there.</summary>
+    public static byte[] Bytes(nint a, in Guid key)
+    {
+        uint n;
+        fixed (Guid* k = &key)
+        {
+            if (((delegate* unmanaged<nint, Guid*, uint*, int>)Com.Vt(a)[14])(a, k, &n) < 0) return [];
+            var b = new byte[n];
+            fixed (byte* p = b) return ((delegate* unmanaged<nint, Guid*, byte*, uint, uint*, int>)Com.Vt(a)[15])(a, k, p, n, &n) < 0 ? [] : b;
+        }
+    }
+
+    public static string Text(nint a, in Guid key)
+    {
+        uint n;
+        fixed (Guid* k = &key)
+        {
+            if (((delegate* unmanaged<nint, Guid*, uint*, int>)Com.Vt(a)[11])(a, k, &n) < 0) return "";
+            var s = new char[n + 1];
+            fixed (char* p = s) return ((delegate* unmanaged<nint, Guid*, char*, uint, uint*, int>)Com.Vt(a)[12])(a, k, p, n + 1, &n) < 0 ? "" : new string(p, 0, (int)n);
+        }
+    }
+
+    /// <summary>A kind of video: this format, size and speed, whole frames, square pixels, BT.709 colors in video range.</summary>
+    public static nint Picture(in Guid format, int width, int height, int fps, int fpsDen)
+    {
+        var t = MediaType();
+        Set(t, MajorType, Video);
+        Set(t, Subtype, format);
+        Set64(t, FrameSize, (ulong)width << 32 | (uint)height);
+        Set64(t, FrameRate, (ulong)fps << 32 | (uint)fpsDen);
+        Set64(t, PixelShape, 1UL << 32 | 1);
+        Set(t, Interlacing, 2);
+        Set(t, Primaries, 2); Set(t, Transfer, 5); Set(t, Matrix, 1); Set(t, Range, 2);
+        return t;
+    }
 
     public static nint Buffer(int bytes) { nint b = 0; Com.Check(MFCreateMemoryBuffer((uint)bytes, &b), "MFCreateMemoryBuffer"); return b; }
 
@@ -62,6 +105,25 @@ public static unsafe class Mf
         finally { Com.Release(ref b); }
     }
 
+    /// <summary>A sample that is a picture on the graphics card, nothing is copied.</summary>
+    public static nint Sample(nint texture, long time, long duration)
+    {
+        nint b = 0, s = 0;
+        try
+        {
+            fixed (Guid* g = &Gpu.IidTexture2D) Com.Check(MFCreateDXGISurfaceBuffer(g, texture, 0, 0, &b), "MFCreateDXGISurfaceBuffer");
+            uint most;
+            if (((delegate* unmanaged<nint, uint*, int>)Com.Vt(b)[7])(b, &most) >= 0) SetLength(b, (int)most);   // some drivers take 0 bytes for an empty picture
+            Com.Check(MFCreateSample(&s), "MFCreateSample");
+            Com.Check(((delegate* unmanaged<nint, nint, int>)Com.Vt(s)[42])(s, b), "AddBuffer");
+            ((delegate* unmanaged<nint, long, int>)Com.Vt(s)[36])(s, time);
+            ((delegate* unmanaged<nint, long, int>)Com.Vt(s)[38])(s, duration);
+            return s;
+        }
+        catch { Com.Release(ref s); throw; }
+        finally { Com.Release(ref b); }
+    }
+
     public static byte* Lock(nint buffer, out int length)
     {
         byte* p; uint max, cur;
@@ -74,5 +136,6 @@ public static unsafe class Mf
     public static nint BufferOf(nint sample) { nint b = 0; Com.Check(((delegate* unmanaged<nint, uint, nint*, int>)Com.Vt(sample)[40])(sample, 0, &b), "GetBufferByIndex"); return b; }
     /// <summary>All of a sample's data as one block of memory.</summary>
     public static nint Joined(nint sample) { nint b = 0; Com.Check(((delegate* unmanaged<nint, nint*, int>)Com.Vt(sample)[41])(sample, &b), "ConvertToContiguousBuffer"); return b; }
-    public static long TimeOf(nint sample) { long t; return ((delegate* unmanaged<nint, long*, int>)Com.Vt(sample)[35])(sample, &t) < 0 ? 0 : t; }
+    public static long TimeOf(nint sample) => TimeOf(sample, out long t) ? t : 0;
+    public static bool TimeOf(nint sample, out long time) { long t; bool has = ((delegate* unmanaged<nint, long*, int>)Com.Vt(sample)[35])(sample, &t) >= 0; time = has ? t : 0; return has; }
 }

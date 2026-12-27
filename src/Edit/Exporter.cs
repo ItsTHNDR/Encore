@@ -233,8 +233,12 @@ public static unsafe class Exporter
         {
             var cfg = new VideoSettings(fps, q, 0, hevc).For(v.Width, v.Height) with { Quality = 16 };
             if (cfg.Width != v.Width || cfg.Height != v.Height || cfg.Hevc != hevc) return null;
-            using var e = new NvEncoder(gpu, cfg, (_, _, _, _) => { });
-            if (e.Header.AsSpan().SequenceEqual(want)) return cfg;
+            try
+            {
+                using var e = VideoEncoder.Open(gpu, cfg, (_, _, _, _) => { });
+                if (e.Header.AsSpan().SequenceEqual(want)) return cfg;
+            }
+            catch (Exception e) when (e is NativeError or NotSupportedException) { Log.Write($"{e.Message}, so the clip's picture is made again"); return null; }
         }
         Log.Write("The clip was made with other settings, making its picture again");
         return null;
@@ -245,10 +249,16 @@ public static unsafe class Exporter
 
     static Track Again(Track v, long[] times, int first, int last, EncoderConfig cfg, Look look, int every, Spool spool, Action<double> progress, CancellationToken cancel)
     {
-        using var gpu = new Gpu();
-        using var d = new VideoDecoder(gpu, v);
-        var (samples, header) = Encode(gpu, d, times, first, last, cfg, look, every, spool, progress, cancel);
-        var o = Like(v, cfg.Width, cfg.Height, Track.ForVideo(new VideoFormat(cfg.Width, cfg.Height, cfg.Fps, cfg.Hevc, header)).Entry);
+        (List<Sample> Samples, VideoFormat Format) Make()
+        {
+            using var gpu = new Gpu();
+            using var d = new VideoDecoder(gpu, v);
+            return Encode(gpu, d, times, first, last, cfg, look, every, spool, progress, cancel);
+        }
+        List<Sample> samples; VideoFormat format;
+        try { (samples, format) = Make(); }
+        catch (OtherCard) { (samples, format) = Make(); }
+        var o = Like(v, format.Width, format.Height, Track.ForVideo(format).Entry);
         // With B-frames some are stored before others that are shown first. Start later by as much as the worst one needs.
         o.Skip = -Math.Min(0, samples.Count == 0 ? 0 : samples.Min(s => s.Shift));
         foreach (var s in samples) o.Add(s with { Shift = s.Shift + (int)o.Skip });
@@ -257,7 +267,7 @@ public static unsafe class Exporter
     }
 
     /// <summary>Plays frames first..last and encodes them. every: 2 keeps every other frame.</summary>
-    static (List<Sample> Samples, byte[] Header) Encode(Gpu gpu, VideoDecoder d, long[] times, int first, int last, EncoderConfig cfg, Look look, int every, Spool spool, Action<double>? progress, CancellationToken cancel)
+    static (List<Sample> Samples, VideoFormat Format) Encode(Gpu gpu, VideoDecoder d, long[] times, int first, int last, EncoderConfig cfg, Look look, int every, Spool spool, Action<double>? progress, CancellationToken cancel)
     {
         // Which frames, and when each is shown in the new clip
         var pick = new List<int>();
@@ -265,6 +275,7 @@ public static unsafe class Exporter
         var at = pick.Select(i => times[i] - times[first]).Append(times[last] - times[first]).ToArray();
 
         var done = new List<Sample>(pick.Count);
+        var order = new List<int>(pick.Count);   // which frame each of them is
         byte[] room = new byte[1 << 20];
         void Take(byte* data, int size, long n, bool key)
         {
@@ -272,10 +283,11 @@ public static unsafe class Exporter
             int bytes;
             fixed (byte* p = room) bytes = Nal.ToLengths(data, size, p);
             int i = done.Count;
+            order.Add((int)n);
             done.Add(spool.Add(room.AsSpan(0, bytes), (int)(at[i + 1] - at[i]), key) with { Shift = (int)(at[n] - at[i]) });
         }
 
-        using var e = new NvEncoder(gpu, cfg, Take);
+        using var e = VideoEncoder.Open(gpu, [cfg, cfg with { Hevc = !cfg.Hevc }], Take);
         using var scale = new Scaler(gpu, cfg.Width, cfg.Height, Dxgi.YuvStudio709, Dxgi.YuvStudio709);
         using var sticker = new KeySticker(gpu);
         var spot = Edit.Whole(KeyOverlay.Place(look.Spot, cfg.Width, cfg.Height), cfg.Width, cfg.Height, 2);
@@ -302,10 +314,16 @@ public static unsafe class Exporter
         if (done.Count == 0) throw new InvalidDataException("The clip's picture couldn't be read");
         if (done.Count < pick.Count)
         {
-            // The clip ends early (damaged). Hold the last frame so picture and sound still end together.
-            done[^1] = done[^1] with { Duration = (int)(at[^1] - at[done.Count - 1]) };
+            // The clip ends early (damaged), or the encoder left one out. Hold the one before it, so picture and sound stay together.
+            // In the order they're stored each comes when the next number is due, those with B-frames are only shown at another time.
+            order.Sort();
+            for (int i = 0; i < done.Count; i++)
+            {
+                long shown = at[i] + done[i].Shift, starts = at[order[i]];
+                done[i] = done[i] with { Duration = (int)((i + 1 < done.Count ? at[order[i + 1]] : at[^1]) - starts), Shift = (int)(shown - starts) };
+            }
         }
-        return (done, e.Header);
+        return (done, new VideoFormat(cfg.Width, cfg.Height, cfg.Fps, e.Settings.Hevc, e.Header));
     }
 
     // ---- sound ----
