@@ -44,6 +44,7 @@ public static class Guard
         using var heart = new Heart();
         int quick = 0;
         bool back = false;
+        OwnFile.LoadAll();
         Win32.TrimMemory();
         while (true)
         {
@@ -93,14 +94,14 @@ public static class Guard
 
     static int Start()
     {
-        try { using var p = Process.Start(new ProcessStartInfo(Environment.ProcessPath!, ["--engine", "--again", "--guard-is", Environment.ProcessId.ToString()]) { UseShellExecute = false }); return p?.Id ?? 0; }
+        try { using var p = Process.Start(new ProcessStartInfo(OwnFile.Path, ["--engine", "--again", "--guard-is", Environment.ProcessId.ToString()]) { UseShellExecute = false }); return p?.Id ?? 0; }
         catch (Exception e) { Log.Error("Starting Encore", e); return 0; }   // the exe is being replaced, say. Tried again.
     }
 
     /// <summary>Starts a guard for this process.</summary>
     public static Process? Hire()
     {
-        try { return Process.Start(new ProcessStartInfo(Environment.ProcessPath!, ["--guard", Environment.ProcessId.ToString()]) { UseShellExecute = false }); }
+        try { return Process.Start(new ProcessStartInfo(OwnFile.Path, ["--guard", Environment.ProcessId.ToString()]) { UseShellExecute = false }); }
         catch (Exception e) { Log.Error("Starting the guard", e); return null; }
     }
 }

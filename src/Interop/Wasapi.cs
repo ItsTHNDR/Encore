@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
 
 namespace Encore.Interop;
 
@@ -19,6 +20,14 @@ public static unsafe class Wasapi
     [StructLayout(LayoutKind.Sequential, Pack = 1)]
     struct WaveFormat { public ushort Tag, Channels; public uint Rate, BytesPerSec; public ushort BlockAlign, Bits, Extra; }
     static WaveFormat Stereo => new() { Tag = 3, Channels = 2, Rate = Rate, BytesPerSec = Rate * 8, BlockAlign = 8, Bits = 32 };
+    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    struct WideFormat { public WaveFormat Basic; public ushort Valid; public uint Places; public Guid Kind; }
+    /// <summary>7.1. What programs play is always asked for like this and folded down in AudioStream, see there.</summary>
+    static WideFormat Surround => new()
+    {
+        Basic = new() { Tag = 0xFFFE, Channels = 8, Rate = Rate, BytesPerSec = Rate * 32, BlockAlign = 32, Bits = 32, Extra = 22 },
+        Valid = 32, Places = 0x63F, Kind = new("00000003-0000-0010-8000-00aa00389b71"),
+    };
 
     [StructLayout(LayoutKind.Explicit, Size = 24)] struct PropVariant { [FieldOffset(0)] public ushort Type; [FieldOffset(8)] public nint Pointer; [FieldOffset(8)] public uint BlobSize; [FieldOffset(16)] public nint Blob; }
     [StructLayout(LayoutKind.Sequential)] struct PropertyKey { public Guid Id; public uint Pid; }
@@ -62,6 +71,7 @@ public static unsafe class Wasapi
     }
 
     internal static void EachSpeaker(Action<string, nint> use) => Each(0, d => use(DeviceId(d), d));
+    internal static string NameOf(nint device) => Property(device, 14);
 
     static void Each(int kind, Action<nint> use)
     {
@@ -125,7 +135,7 @@ public static unsafe class Wasapi
             fixed (Guid* g = &IidAudioClient) Com.Check(((delegate* unmanaged<nint, Guid*, uint, nint, nint*, int>)Com.Vt(d)[3])(d, g, 0x17, 0, &c), "Open microphone");
         }
         finally { Com.Release(ref d); Com.Release(ref e); }
-        return Start(c, 0x80000000 | 0x08000000);   // let Windows convert to 48 kHz stereo
+        return Start(c, 0x80000000 | 0x08000000, false);   // let Windows convert to 48 kHz stereo
     }
 
     /// <summary>
@@ -133,6 +143,14 @@ public static unsafe class Wasapi
     /// or headset, so switching or unplugging them doesn't interrupt it.
     /// </summary>
     public static AudioStream OpenProgram(uint pid, bool include)
+    {
+        try { return Start(Program(pid, include), Loopback, true); }
+        catch (NativeError e) when (e.Code is unchecked((int)0x88890008) or unchecked((int)0x80070057)) { return Start(Program(pid, include), Loopback, false); }   // a Windows that won't give 7.1
+    }
+
+    const uint Loopback = 0x00020000 | 0x80000000 | 0x08000000;
+
+    static nint Program(uint pid, bool include)
     {
         var lp = new LoopbackParams { Type = 1, Pid = pid, Mode = include ? 0 : 1 };
         var pv = new PropVariant { Type = 65, BlobSize = (uint)sizeof(LoopbackParams), Blob = (nint)(&lp) };
@@ -156,22 +174,21 @@ public static unsafe class Wasapi
             Com.Check(result, "Listen to a program");
         }
         finally { Com.Release(ref operation); Com.Release(ref handler); }
-        return Start(client, 0x00020000 | 0x80000000 | 0x08000000);   // loopback
+        return client;
     }
 
-    /// <summary>Everything playing on the default speakers or headset. Sends nothing at all while nothing plays.</summary>
-    public static AudioStream OpenSpeakerMix(out string deviceId)
+    /// <summary>Everything that plays on one of the speakers or headsets. Sends nothing at all while nothing has it open.</summary>
+    public static AudioStream OpenOutput(string id)
     {
         var e = Enumerator();
         nint d = 0, c = 0;
         try
         {
-            Com.Check(((delegate* unmanaged<nint, int, int, nint*, int>)Com.Vt(e)[4])(e, 0, 0, &d), "Default speakers");
-            deviceId = DeviceId(d);
-            fixed (Guid* g = &IidAudioClient) Com.Check(((delegate* unmanaged<nint, Guid*, uint, nint, nint*, int>)Com.Vt(d)[3])(d, g, 0x17, 0, &c), "Speakers");
+            fixed (char* s = id) Com.Check(((delegate* unmanaged<nint, char*, nint*, int>)Com.Vt(e)[5])(e, s, &d), "Listen to an output");
+            fixed (Guid* g = &IidAudioClient) Com.Check(((delegate* unmanaged<nint, Guid*, uint, nint, nint*, int>)Com.Vt(d)[3])(d, g, 0x17, 0, &c), "Listen to an output");
         }
         finally { Com.Release(ref d); Com.Release(ref e); }
-        return Start(c, 0x00020000 | 0x80000000 | 0x08000000);
+        return Start(c, Loopback, true);
     }
 
     public static string? DefaultSpeakersId()
@@ -182,16 +199,17 @@ public static unsafe class Wasapi
         finally { Com.Release(ref d); Com.Release(ref e); }
     }
 
-    static AudioStream Start(nint client, uint flags)
+    static AudioStream Start(nint client, uint flags, bool wide)
     {
         nint capture = 0;
         try
         {
-            var f = Stereo;
-            Com.Check(((delegate* unmanaged<nint, int, uint, long, long, WaveFormat*, nint, int>)Com.Vt(client)[3])(client, 0, flags, 5_000_000, 0, &f, 0), "Audio setup");
+            var f = Surround;
+            if (!wide) f.Basic = Stereo;
+            Com.Check(((delegate* unmanaged<nint, int, uint, long, long, WideFormat*, nint, int>)Com.Vt(client)[3])(client, 0, flags, 5_000_000, 0, &f, 0), "Audio setup");
             fixed (Guid* g = &IidCaptureClient) Com.Check(((delegate* unmanaged<nint, Guid*, nint*, int>)Com.Vt(client)[14])(client, g, &capture), "Audio capture");
             Com.Check(((delegate* unmanaged<nint, int>)Com.Vt(client)[10])(client), "Audio start");
-            return new AudioStream(client, capture);
+            return new AudioStream(client, capture, wide);
         }
         catch { Com.Release(ref capture); Com.Release(ref client); throw; }
     }
@@ -265,20 +283,41 @@ public sealed unsafe class Speakers : IDisposable
     }
 }
 
+/// <summary>The sound one program has open on one of the speakers or headsets.</summary>
+public sealed class SoundSession
+{
+    public required string Device, DeviceName;
+    /// <summary>0 for Windows' own beeps.</summary>
+    public required uint Pid;
+    /// <summary>It's running, even if there's nothing to hear at the moment.</summary>
+    public bool Playing;
+    /// <summary>How loud it is right now, by Windows' own meter.</summary>
+    public float Peak;
+    /// <summary>How often it was heard on that meter while listening to the program gave nothing.</summary>
+    public int Odd;
+    /// <summary>When it was last playing, and when there was last something to hear.</summary>
+    public long Last, Loud = long.MinValue / 2;
+    internal nint Control, Meter;
+    internal bool Seen;
+}
+
 /// <summary>Which programs have sound open, on every speaker and headset. Says so the moment a new one shows up.</summary>
 public sealed unsafe class SoundSessions(Action appeared) : IDisposable
 {
     static readonly Guid IidManager = new("77aa99a0-1bd6-484f-8bc7-2c654c9a9b6f"), IidControl2 = new("bfb7ff88-7239-4fc9-8fa2-07c950be9c6d");
-    static readonly Guid IidNotify = new("641dd20b-4d41-49cc-aba3-174b9477bb08");
+    static readonly Guid IidNotify = new("641dd20b-4d41-49cc-aba3-174b9477bb08"), IidMeter = new("c02216f6-8c67-4b5b-9d00-d008e73e0064");
 
-    sealed class Endpoint { public nint Manager, Notify; public bool Seen; }
+    sealed class Endpoint { public nint Manager, Notify; public string Name = ""; public bool Seen; }
     readonly Dictionary<string, Endpoint> endpoints = [];
+    readonly Dictionary<string, SoundSession> sessions = [];
 
-    /// <summary>Process ids with sound open. Windows' own beeps have none and are left out.</summary>
-    public HashSet<uint> Scan()
+    public IReadOnlyCollection<SoundSession> All => sessions.Values;
+
+    /// <summary>Finds out what's there.</summary>
+    public void Scan()
     {
-        var pids = new HashSet<uint>();
         foreach (var e in endpoints.Values) e.Seen = false;
+        foreach (var s in sessions.Values) s.Seen = false;
         Wasapi.EachSpeaker((id, device) =>
         {
             if (!endpoints.TryGetValue(id, out var e))
@@ -286,7 +325,7 @@ public sealed unsafe class SoundSessions(Action appeared) : IDisposable
                 nint m = 0;
                 fixed (Guid* g = &IidManager)
                     if (((delegate* unmanaged<nint, Guid*, uint, nint, nint*, int>)Com.Vt(device)[3])(device, g, 0x17, 0, &m) < 0) return;
-                e = endpoints[id] = new Endpoint { Manager = m, Notify = Callback.Create(IidNotify, (_, _) => appeared()) };
+                e = endpoints[id] = new Endpoint { Manager = m, Notify = Callback.Create(IidNotify, (_, _) => appeared()), Name = Wasapi.NameOf(device) };
                 ((delegate* unmanaged<nint, nint, int>)Com.Vt(m)[6])(m, e.Notify);
             }
             e.Seen = true;
@@ -298,20 +337,42 @@ public sealed unsafe class SoundSessions(Action appeared) : IDisposable
             {
                 nint s = 0;
                 if (((delegate* unmanaged<nint, int, nint*, int>)Com.Vt(list)[4])(list, i, &s) < 0) continue;
-                if (Com.TryQuery(s, IidControl2, out var c) >= 0)
-                {
-                    uint pid = 0; int state = 0;
-                    ((delegate* unmanaged<nint, uint*, int>)Com.Vt(c)[14])(c, &pid);
-                    ((delegate* unmanaged<nint, int*, int>)Com.Vt(c)[3])(c, &state);
-                    if (pid != 0 && state != 2) pids.Add(pid);
-                    Com.Release(ref c);
-                }
+                if (Com.TryQuery(s, IidControl2, out var c) >= 0) { if (!Keep(c, id, e.Name)) Com.Release(ref c); }
                 Com.Release(ref s);
             }
             Com.Release(ref list);
         });
         foreach (var (id, e) in endpoints.ToArray()) if (!e.Seen) { Drop(e); endpoints.Remove(id); }
-        return pids;
+        foreach (var (key, s) in sessions.ToArray()) if (!s.Seen) { Drop(s); sessions.Remove(key); }
+        Poll();
+    }
+
+    /// <summary>True when it's a new one, which then holds on to control.</summary>
+    bool Keep(nint control, string device, string name)
+    {
+        int state = 0; uint pid = 0; char* key = null;
+        ((delegate* unmanaged<nint, int*, int>)Com.Vt(control)[3])(control, &state);
+        if (state == 2 || ((delegate* unmanaged<nint, char**, int>)Com.Vt(control)[13])(control, &key) < 0) return false;
+        string k;
+        try { k = new string(key); } finally { Com.CoTaskMemFree((nint)key); }
+        if (sessions.TryGetValue(k, out var known)) { known.Seen = true; return false; }
+        ((delegate* unmanaged<nint, uint*, int>)Com.Vt(control)[14])(control, &pid);
+        Com.TryQuery(control, IidMeter, out var meter);
+        sessions[k] = new SoundSession { Device = device, DeviceName = name, Pid = pid, Control = control, Meter = meter, Seen = true };
+        return true;
+    }
+
+    /// <summary>Who's playing right now, and how loud? Cheap enough to ask many times a second.</summary>
+    public void Poll()
+    {
+        foreach (var s in sessions.Values)
+        {
+            int state = 0; float peak = 0;
+            ((delegate* unmanaged<nint, int*, int>)Com.Vt(s.Control)[3])(s.Control, &state);
+            s.Playing = state == 1;
+            if (s.Playing && s.Meter != 0) ((delegate* unmanaged<nint, float*, int>)Com.Vt(s.Meter)[3])(s.Meter, &peak);
+            s.Peak = peak;
+        }
     }
 
     static void Drop(Endpoint e)
@@ -321,36 +382,151 @@ public sealed unsafe class SoundSessions(Action appeared) : IDisposable
         Com.Release(ref e.Manager);
     }
 
-    public void Dispose() { foreach (var e in endpoints.Values) Drop(e); endpoints.Clear(); }
+    static void Drop(SoundSession s) { Com.Release(ref s.Meter); Com.Release(ref s.Control); }
+
+    public void Dispose()
+    {
+        foreach (var e in endpoints.Values) Drop(e);
+        foreach (var s in sessions.Values) Drop(s);
+        endpoints.Clear(); sessions.Clear();
+    }
 }
 
-/// <summary>A running 48 kHz stereo stream.</summary>
-public sealed unsafe class AudioStream(nint client, nint capture) : IDisposable
+/// <summary>
+/// A running 48 kHz stream that hands over stereo. Read it whenever there's time, nothing gets lost meanwhile. Wide ones come
+/// in with 7.1 channels and are folded down here. Windows can do that too, but it turns everything down to 21% so that eight
+/// full channels would fit, and with a headset set to 7.1 that goes for every program that only plays stereo.
+/// </summary>
+public sealed unsafe class AudioStream : IDisposable
 {
+    // Front left and right, center, bass, back left and right, side left and right. The proportions are Windows' own.
+    static readonly Vector256<float> Left = Vector256.Create(1, 0, 0.7071f, 0.3162f, 0.8546f, 0.5243f, 0.916f, 0.4054f), Right = Vector256.Create(0, 1, 0.7071f, 0.3162f, 0.5243f, 0.8546f, 0.4054f, 0.916f);
+
     /// <summary>data is null when Windows says "this part is silence".</summary>
     public delegate void Packet(float* data, int frames, long time, bool gap);
+
+    /// <summary>What was picked up from Windows, one packet after the other. From is where its sound starts, -1 for silence.</summary>
+    sealed class Pile
+    {
+        public float[] Sound = new float[8 * 480 * 2];
+        public int Length;
+        public readonly List<(int From, int Frames, long Time, bool Gap)> Packets = [];
+
+        public Span<float> Room(int frames)
+        {
+            if (Length + frames * 2 > Sound.Length) Array.Resize(ref Sound, Math.Max(Sound.Length * 2, Length + frames * 2));
+            Length += frames * 2;
+            return Sound.AsSpan(Length - frames * 2, frames * 2);
+        }
+        public void Clear() { Length = 0; Packets.Clear(); }
+    }
+
+    nint client, capture;
+    readonly bool wide;
+    readonly object gate = new();
+    Pile picked = new(), used = new();   // they swap places, so picking up never has to wait for someone who's still busy
+    NativeError? gone;
+
+    public AudioStream(nint client, nint capture, bool wide = false)
+    {
+        this.client = client; this.capture = capture; this.wide = wide;
+        Pump.Add(this);
+    }
+
+    /// <summary>Picks up what Windows has. Only the pump does that.</summary>
+    internal void PickUp()
+    {
+        lock (gate)
+        {
+            if (client == 0 || gone != null) return;
+            if (picked.Packets.Count > 1000) picked.Clear();   // nobody has read it for ten seconds
+            try
+            {
+                while (true)
+                {
+                    uint next = 0;
+                    Com.Check(((delegate* unmanaged<nint, uint*, int>)Com.Vt(capture)[5])(capture, &next), "Audio read");
+                    if (next == 0) return;
+                    float* data; uint frames, flags; ulong pos, time;
+                    Com.Check(((delegate* unmanaged<nint, float**, uint*, uint*, ulong*, ulong*, int>)Com.Vt(capture)[3])(capture, &data, &frames, &flags, &pos, &time), "Audio read");
+                    int from = -1;
+                    if (frames > 0 && (flags & 2) == 0)
+                    {
+                        from = picked.Length;
+                        var to = picked.Room((int)frames);
+                        if (!wide) new ReadOnlySpan<float>(data, to.Length).CopyTo(to);
+                        else for (int i = 0; i < (int)frames; i++) { var v = Vector256.Load(data + i * 8); to[i * 2] = Vector256.Dot(v, Left); to[i * 2 + 1] = Vector256.Dot(v, Right); }
+                    }
+                    if (frames > 0) picked.Packets.Add((from, (int)frames, (flags & 4) != 0 ? 0 : (long)time, (flags & 1) != 0));
+                    ((delegate* unmanaged<nint, uint, int>)Com.Vt(capture)[4])(capture, frames);
+                }
+            }
+            catch (NativeError e) { gone = e; }
+        }
+    }
 
     /// <summary>Hands over everything recorded since last time. Throws when the device is gone.</summary>
     public int Read(Packet use)
     {
-        int total = 0;
-        while (true)
+        lock (gate)
         {
-            uint next = 0;
-            Com.Check(((delegate* unmanaged<nint, uint*, int>)Com.Vt(capture)[5])(capture, &next), "Audio read");
-            if (next == 0) return total;
-            float* data; uint frames, flags; ulong pos, time;
-            Com.Check(((delegate* unmanaged<nint, float**, uint*, uint*, ulong*, ulong*, int>)Com.Vt(capture)[3])(capture, &data, &frames, &flags, &pos, &time), "Audio read");
-            try { if (frames > 0) use((flags & 2) != 0 ? null : data, (int)frames, (flags & 4) != 0 ? 0 : (long)time, (flags & 1) != 0); }
-            finally { ((delegate* unmanaged<nint, uint, int>)Com.Vt(capture)[4])(capture, frames); }
-            total += (int)frames;
+            (picked, used) = (used, picked);
+            picked.Clear();
+            if (used.Packets.Count == 0 && gone != null) throw gone;
         }
+        int total = 0;
+        fixed (float* sound = used.Sound)
+            foreach (var (from, frames, time, gap) in used.Packets) { use(from < 0 ? null : sound + from, frames, time, gap); total += frames; }
+        return total;
     }
 
     public void Dispose()
     {
-        if (client != 0) ((delegate* unmanaged<nint, int>)Com.Vt(client)[11])(client);
-        Com.Release(ref capture);
-        Com.Release(ref client);
+        Pump.Remove(this);
+        lock (gate)
+        {
+            if (client != 0) ((delegate* unmanaged<nint, int>)Com.Vt(client)[11])(client);
+            Com.Release(ref capture);
+            Com.Release(ref client);
+        }
+    }
+
+    /// <summary>
+    /// Empties all open streams, all the time. For a single program Windows only ever keeps 30 ms, whatever it's asked for,
+    /// and drops the rest without a word. A game that keeps every core busy makes others wait longer than that. So this one
+    /// does nothing else, and goes before them.
+    /// </summary>
+    static class Pump
+    {
+        static readonly List<AudioStream> open = [];
+        static volatile AudioStream[] streams = [];
+        static readonly AutoResetEvent some = new(false);
+        static bool running;
+
+        public static void Add(AudioStream s)
+        {
+            lock (open)
+            {
+                open.Add(s); streams = [.. open];
+                if (!running) new Thread(Run) { IsBackground = true, Name = "Sound pump", Priority = ThreadPriority.Highest }.Start();
+                running = true;
+            }
+            some.Set();
+        }
+
+        public static void Remove(AudioStream s) { lock (open) { open.Remove(s); streams = [.. open]; } }
+
+        static void Run()
+        {
+            Com.RoInitialize(1);
+            using var _ = new OnTime("Pro Audio");
+            using var timer = new Timer100ns();
+            while (true)
+            {
+                if (streams is not { Length: > 0 } now) { some.WaitOne(); continue; }
+                foreach (var s in now) s.PickUp();
+                timer.Wait(5 * 10_000);
+            }
+        }
     }
 }

@@ -19,6 +19,8 @@ public sealed class Newest
     public DateTime? Checked { get; set; }
     /// <summary>Why the last try didn't work.</summary>
     public string? Problem { get; set; }
+    /// <summary>The last version that was put in. If that one doesn't work here, it isn't tried again without being asked.</summary>
+    public string? Tried { get; set; }
 }
 
 /// <summary>What the window shows about it.</summary>
@@ -33,6 +35,8 @@ public sealed class UpdateStatus
     public double? Got { get; set; }
     /// <summary>It's here, and goes in as soon as nothing is being recorded.</summary>
     public bool Ready { get; set; }
+    /// <summary>Nobody asked for it, so it waits until the game is over.</summary>
+    public bool Waits { get; set; }
 }
 
 /// <summary>
@@ -82,7 +86,7 @@ public static class Updates
     {
         try
         {
-            var p = new Process { StartInfo = new(Environment.ProcessPath!, [step]) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true }, EnableRaisingEvents = true };
+            var p = new Process { StartInfo = new(OwnFile.Path, [step]) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true }, EnableRaisingEvents = true };
             p.OutputDataReceived += (_, e) => { if (double.TryParse(e.Data, CultureInfo.InvariantCulture, out var d)) says(d); };
             p.Exited += (_, _) => done(p.ExitCode);
             p.Start();
@@ -128,6 +132,7 @@ public static class Updates
             a.EnsureSuccessStatusCode();
             var n = Read(await a.Content.ReadAsStringAsync(limit.Token));
             n.Checked = DateTime.UtcNow;
+            n.Tried = Load().Tried;
             Keep(n);
             Log.Write($"The newest Encore is {n.Version}, this is {Current}");
             return 0;
@@ -169,7 +174,7 @@ public static class Updates
         try
         {
             if (!IsNewer(n.Version)) return 1;
-            if (!MayChange(Environment.ProcessPath!)) throw new InvalidDataException(ByHand);   // before all of it is downloaded for nothing
+            if (!MayChange(OwnFile.Path)) throw new InvalidDataException(ByHand);   // before all of it is downloaded for nothing
             if (!n.Url.StartsWith(Files, StringComparison.Ordinal) || n.Sha256.Length != 64) throw new InvalidDataException("The download can't be checked, so it's left alone");
             Directory.CreateDirectory(Folder);
             var part = Path.Combine(Folder, "Encore.part");
@@ -218,9 +223,12 @@ public static class Updates
     /// <summary>Hands over to the new exe, which closes this Encore. The code it ends with only matters if this one is still here then.</summary>
     public static Process? StartInstall(bool window, Action<int> done)
     {
+        var n = Load();
+        n.Tried = n.Version;
+        Keep(n);
         try
         {
-            var p = new Process { StartInfo = new(Fresh, ["--install", Environment.ProcessPath!, .. window ? new[] { "--window" } : []]) { UseShellExecute = false }, EnableRaisingEvents = true };
+            var p = new Process { StartInfo = new(Fresh, ["--install", OwnFile.Path, .. window ? new[] { "--window" } : []]) { UseShellExecute = false }, EnableRaisingEvents = true };
             p.Exited += (_, _) => done(p.ExitCode);
             p.Start();
             return p;

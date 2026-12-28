@@ -71,6 +71,8 @@ public sealed class MainWindow : Form
 #else
         using var w = new MainWindow();
 #endif
+        using var seen = new EventWaitHandle(false, EventResetMode.ManualReset, Ipc.Name("WindowSeen"));
+        w.seen = seen;
         _ = w.Handle;
         RegisteredWaitHandle On(WaitHandle told, Action act) => ThreadPool.RegisterWaitForSingleObject(told, (_, _) => { try { w.BeginInvoke(act); } catch (InvalidOperationException) { } }, null, -1, false);
         RegisteredWaitHandle showing = On(show, w.ComeUp), closing = On(close, w.End);
@@ -79,6 +81,7 @@ public sealed class MainWindow : Form
             w.ComeUp();
             ClipCanvas.SweepCopies();
             await w.Link.Start();
+            _ = Task.Run(OwnFile.LoadAll);
             if (w.Link.Settings.Updates && w.Link.Status.Update is { Looking: false } u && !(DateTime.UtcNow - u.Checked < TimeSpan.FromHours(1))) w.Link.Do("look");
         };
         Application.Run(w);
@@ -228,7 +231,13 @@ public sealed class MainWindow : Form
     }
 
     /// <summary>Asks often while levels and timers are on screen, rarely otherwise.</summary>
-    void Pace() => Link.Every = Away ? 2000 : shown is HomePage or SettingsPage ? ContainsFocus || ActiveForm == this ? 100 : 250 : 500;
+    void Pace()
+    {
+        Link.Every = Away ? 2000 : shown is HomePage or SettingsPage ? ContainsFocus || ActiveForm == this ? 100 : 250 : 500;
+        if (Away) seen?.Reset(); else seen?.Set();
+    }
+    /// <summary>Tells the running part whether there's a window to bring back after an update.</summary>
+    EventWaitHandle? seen;
 
     protected override void OnActivated(EventArgs e) { base.OnActivated(e); Pace(); shown?.Invalidate(); }
     protected override void OnDeactivate(EventArgs e) { base.OnDeactivate(e); Pace(); }
@@ -374,7 +383,7 @@ public sealed class MainWindow : Form
         if (e.CloseReason == CloseReason.UserClosing)
         {
             // It goes for real without a tray icon to get it back with, or if an update waits for that
-            if (!ending && Link.Alive && Link.Status.Update is not { Ready: true }) { e.Cancel = true; IntoTray(); return; }
+            if (!ending && Link.Alive && Link.Status.Update is not { Ready: true, Waits: false }) { e.Cancel = true; IntoTray(); return; }
             if (shown is EditorPage { Leaving: false } clip && (clip.Busy || clip.Edited))
             {
                 e.Cancel = true;

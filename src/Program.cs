@@ -20,6 +20,10 @@ static class Program
     [STAThread]
     static int Main(string[] args)
     {
+        OwnFile.Remember();
+#if SELFTEST
+        Dev.WatchParts();
+#endif
         switch (args.FirstOrDefault())
         {
             case "--guard": return args.Length > 1 && int.TryParse(args[1], out var pid) ? Guard.Run(pid) : 1;
@@ -40,8 +44,8 @@ static class Program
         }
 
         // Opened by hand: make sure it's running, and that it's this one, then show the window
-        if (Ipc.EngineRuns() && Ipc.TakeOver() is { } running) { Process.Start(new ProcessStartInfo(running, ["--ui"]) { UseShellExecute = false })?.Dispose(); return 0; }
-        if (!Ipc.EngineRuns()) Process.Start(new ProcessStartInfo(Environment.ProcessPath!, ["--engine"]) { UseShellExecute = false })?.Dispose();
+        if (Ipc.EngineRuns() && Ipc.TakeOver() is { } running && File.Exists(running)) { Process.Start(new ProcessStartInfo(running, ["--ui"]) { UseShellExecute = false })?.Dispose(); return 0; }
+        if (!Ipc.EngineRuns()) Process.Start(new ProcessStartInfo(OwnFile.Path, ["--engine"]) { UseShellExecute = false })?.Dispose();
         return UI.MainWindow.Run();
     }
 }

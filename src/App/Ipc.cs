@@ -46,6 +46,12 @@ public static class Ipc
     /// <summary>Is there an engine right now?</summary>
     public static bool EngineRuns() => Runs("Engine");
     public static bool WindowOpen() => Runs("Window");
+    /// <summary>It's open, and neither minimized nor hidden in the tray.</summary>
+    public static bool WindowSeen()
+    {
+        if (!WindowOpen() || !EventWaitHandle.TryOpenExisting(Name("WindowSeen"), out var seen)) return false;
+        using (seen) return seen.WaitOne(0);
+    }
 
     /// <summary>The window goes when Encore is quit. It still asks first if a clip has changes that aren't saved.</summary>
     public static void CloseWindow() { if (EventWaitHandle.TryOpenExisting(Name("CloseWindow"), out var close)) using (close) close.Set(); }
@@ -68,7 +74,7 @@ public static class Ipc
 
     [DllImport("kernel32.dll")] static extern bool GetNamedPipeServerProcessId(SafePipeHandle pipe, out int pid);
 
-    /// <summary>The exe of the Encore that's running.</summary>
+    /// <summary>The exe of the Encore that's running, where it was when that one started.</summary>
     static string? EngineFile()
     {
         try
@@ -89,8 +95,12 @@ public static class Ipc
     /// <returns>The other copy, if it stays.</returns>
     public static string? TakeOver()
     {
-        if (EngineFile() is not { } other || other.Equals(Environment.ProcessPath, StringComparison.OrdinalIgnoreCase)) return null;
-        using (var c = new Client()) if (c.Send(new() { Do = "status" }).GetAwaiter().GetResult()?.Status is { Recording: true }) return other;
+        if (EngineFile() is not { } other) return null;
+        EngineStatus? s;
+        using (var c = new Client()) s = c.Send(new() { Do = "status" }).GetAwaiter().GetResult()?.Status;
+        other = s?.File ?? other;   // it knows better, since 0.1.5
+        if (other.Equals(OwnFile.Path, StringComparison.OrdinalIgnoreCase)) return null;
+        if (s is { Recording: true }) return other;
         Log.Write($"Taking over from {other}");
         Quit();
         return null;

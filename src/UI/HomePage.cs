@@ -17,7 +17,7 @@ sealed class HomePage(MainWindow window, ClipStore store) : ClipCanvas(window, s
     public void Fresh()
     {
         var s = Window.Link.Status;
-        var now = (Window.Link.Alive, s.ReplayOn, string.Join(' ', s.Recordings.Select(r => (r.Main, r.Side, r.Paused))), s.Screens, s.MicOn, s.MicMuted, (s.Problem, s.MicProblem), (s.Saving > 0, s.ReplaySeconds > 0.5, s.App), (s.Update?.Version, s.Update?.Got, s.Update?.Ready, s.Update?.Problem));
+        var now = (Window.Link.Alive, s.ReplayOn, string.Join(' ', s.Recordings.Select(r => (r.Main, r.Side, r.Paused))), s.Screens, s.MicOn, s.MicMuted, (s.Problem, s.MicProblem), (s.Saving > 0, s.ReplaySeconds > 0.5, s.App), (s.Update?.Version, s.Update?.Got, (s.Update?.Ready, s.Update?.Waits), s.Update?.Problem));
         if (now.Equals(shape) && moving > 0) Invalidate(new Rectangle(0, 0, Width, moving));
         else { shape = now; Invalidate(); }
     }
@@ -44,7 +44,7 @@ sealed class HomePage(MainWindow window, ClipStore store) : ClipCanvas(window, s
         else if (s.Update is { Version: { } v } u)
         {
             void Update() => Window.Link.Do("update");
-            y = u.Ready ? Banner(g, y, pad, w, s.Recording ? $"Encore {v} is here and goes in when the recording ends." : $"Putting in Encore {v}, back in a moment.", null, null, Theme.Accent, Glyphs.Download, 1)
+            y = u.Ready ? Banner(g, y, pad, w, s.Recording ? $"Encore {v} is here and goes in when the recording ends." : u.Waits ? $"Encore {v} is here and goes in when you're done playing." : $"Putting in Encore {v}, back in a moment.", null, null, Theme.Accent, Glyphs.Download, 1)
               : u.Got is { } got ? Banner(g, y, pad, w, $"Getting Encore {v}, {got:0%}", null, null, Theme.Accent, Glyphs.Download, got)
               : u.Problem == Updates.ByHand ? Banner(g, y, pad, w, $"Encore {v} is out. {u.Problem}.", "Open GitHub", () => Start(Updates.Page))
               : u.Problem != null ? Banner(g, y, pad, w, $"Encore {v}: {u.Problem}", "Try again", Update)

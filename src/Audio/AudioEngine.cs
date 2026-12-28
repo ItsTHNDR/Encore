@@ -10,7 +10,8 @@ public sealed record AudioSettings(bool Discord = true, bool Mic = true, string?
 /// <summary>
 /// Listens to every program that makes sound, plus the microphone, and turns it into four sound tracks: everything
 /// together, the game (and other programs), Discord, and the mic. Each program is listened to on its own: asking Windows
-/// for "everything but Discord" drops about 30 ms of sound each time any program starts or stops playing.
+/// for "everything but Discord" drops about 30 ms of sound each time any program starts or stops playing. Voice chat that
+/// Windows hides from this is picked out of what the speakers play, see Notice.
 /// </summary>
 public sealed unsafe class AudioEngine : IDisposable
 {
@@ -21,8 +22,9 @@ public sealed unsafe class AudioEngine : IDisposable
 
     const int Frame = AacEncoder.Frame, Rate = AacEncoder.Rate;
     const int Ring = Frame * 192;              // about 4 s
-    const int Latency = Rate * 3 / 10;         // how long to wait for late sound before mixing
+    const int Latency = Rate * 3 / 10;         // how long to wait for late sound before mixing, at least
     const int MaxPrograms = 24;
+    const int Nowhere = 0;                     // the track of programs that aren't recorded, only taken out of something else
 
     sealed class Source
     {
@@ -30,15 +32,35 @@ public sealed unsafe class AudioEngine : IDisposable
         public required int Track;
         public required string Name;
         public uint Pid;
+        public string? Speakers;               // listens to everything on these instead of to a program
         public long Pos;
         public double Drift;
         public bool Started;
         public volatile bool Dead;
-        public AudioStream.Packet Write = null!;
+        public AudioStream.Packet Write = null!, Rest = null!;
         public NoiseCleaner? Cleaner;
+        public readonly long Since = Clock.Now;
+        public long Sounded;                   // when there was last something to hear, from itself
+        public bool Renew, Renewed;            // open it once more
+
+        // When not all of it belongs on its track: what it played lately, and the others that have to be taken out again
+        public Past? Past;
+        public Remainder? Remainder;
+        public Past[] Others = [];
+        public volatile Past[] Sure = [];      // these certainly are in there
+        public int Depth;                      // 1: others have to be taken out. 2: from one of those as well, and that comes first
+        /// <summary>What it plays by itself.</summary>
+        public Past Own => Remainder?.Left ?? (Past ??= new());
+
+        // Only for speakers: is there really a voice, or does somebody just listen to them too?
+        public volatile bool Trust, Proven;
+        public float Proof;
+        public int Nothing;
+        public long Loud, Strange;
+        public bool Told;
     }
 
-    // Programs that take sound from other programs and play it again. Listening to them too would double everything.
+    // Programs that take sound from other programs and play it again. Recording them too would double everything.
     static readonly string[] Mixers = ["voicemeeter", "steelseriessonar", "steelseriesgg", "wavelink", "elgato.wavelink", "beacn", "nvidia broadcast", "audiorelay"];
     static readonly string[] DiscordNames = ["discord", "vesktop", "legcord", "armcord", "webcord"];
 
@@ -57,6 +79,7 @@ public sealed unsafe class AudioEngine : IDisposable
     volatile bool stopping;
     long next;
     float limiter = 1;
+    readonly float[] limiters = [1, 1, 1, 1];
 
     public volatile bool MicMuted;
     /// <summary>A recording is running, so the mic must stay on no matter how quiet it is.</summary>
@@ -70,7 +93,7 @@ public sealed unsafe class AudioEngine : IDisposable
     public string? MicName { get; private set; }
     /// <summary>When the mixer last did its rounds. If this gets old, sound is stuck.</summary>
     public long LastTick { get; private set; } = Clock.Now;
-    public string[] Listening => [.. sources.Select(s => $"{Names[s.Track]}: {s.Name}")];
+    public string[] Listening => [.. sources.Where(s => s.Track != Nowhere).Select(s => $"{Names[s.Track]}: {s.Name}").Distinct()];
 
     public AudioEngine(AudioSettings s, PacketSink onPacket)
     {
@@ -91,21 +114,32 @@ public sealed unsafe class AudioEngine : IDisposable
     {
         Com.RoInitialize(1);
         using var sessions = new SoundSessions(() => wake.Set());
-        var known = new HashSet<uint>();
-        long lastFull = 0;
+        HashSet<uint> known = [], heardOf = [];
+        AudioSettings? last = null;
+        long scanned = 0, updated = 0;
+        bool woken = true;
         while (!stopping)
         {
+            bool all = woken || Clock.Now - scanned > Clock.Second * 9 / 10;
+            if (all) scanned = Clock.Now;
             Try("Programs with sound", () =>
             {
-                var pids = sessions.Scan();
-                bool changed = !pids.SetEquals(known) || sources.Any(s => s.Dead && s.Track != Mic);
-                if (!changed && Clock.Now - lastFull < 5 * Clock.Second) return;
-                known = pids; lastFull = Clock.Now;
-                UpdatePrograms(pids);
+                if (all) sessions.Scan(); else sessions.Poll();
+                var who = sessions.All;
+#if SELFTEST
+                if (Only != null) who = [.. who.Where(x => Only(x.Pid))];
+#endif
+                Notice(who);
+                HashSet<uint> pids = [.. who.Select(x => x.Pid)], loud = [.. who.Where(x => x.Loud > 0).Select(x => x.Pid)];
+                var now = settings;
+                bool changed = now != last || !pids.SetEquals(known) || !loud.SetEquals(heardOf) || sources.Any(s => (s.Dead || s.Renew) && s.Track != Mic) || !ears.Keys.ToHashSet().SetEquals(sources.Where(s => s.Speakers != null).Select(s => s.Speakers!));
+                if (!changed && Clock.Now - updated < 5 * Clock.Second) return;
+                known = pids; heardOf = loud; last = now; updated = Clock.Now;
+                UpdatePrograms(who);
             });
-            Try("Microphone", UpdateMic);
-            wake.WaitOne(resting ? 200 : 1000);
-            if (!stopping) Thread.Sleep(5);   // several notifications at once: handle them together
+            if (all || resting) Try("Microphone", UpdateMic);
+            woken = wake.WaitOne(ears.Count > 0 ? 100 : sessions.All.Any(x => x.Playing) || resting ? 200 : 1000);
+            if (woken && !stopping) Thread.Sleep(5);   // several notifications at once: handle them together
         }
         mixer.Join();   // it may still be reading from them
         foreach (var s in sources) s.Stream.Dispose();
@@ -123,56 +157,166 @@ public sealed unsafe class AudioEngine : IDisposable
         return names.Any(x => n.StartsWith(x, StringComparison.OrdinalIgnoreCase));
     }
 
-    void UpdatePrograms(HashSet<uint> pids)
-    {
-        var all = Processes.Snapshot();
-        var want = new Dictionary<uint, (int Track, string Name)>();
-        foreach (var pid in pids)
-        {
-            if (pid == (uint)Environment.ProcessId || !all.TryGetValue(pid, out var p)) continue;
-            var root = all.RootOf(p);
-            if (root.Name.Equals("explorer.exe", StringComparison.OrdinalIgnoreCase) || Is(root.Name, Mixers)) continue;
-            want[root.Pid] = (Is(root.Name, DiscordNames) ? Discord : Game, root.Name);
-        }
-        // Keep listening to a program that went quiet: opening it again would cost the start of its next sound
-        foreach (var s in sources)
-            if (s.Track != Mic && !s.Dead && !want.ContainsKey(s.Pid) && all.TryGetValue(s.Pid, out var p) && p.Name == s.Name) want[s.Pid] = (s.Track, s.Name);
+    // Who is heard through which process, who is in another one's sound as well (or may be), and which processes are Discord
+    Dictionary<uint, uint> home = [];
+    List<(uint Who, uint In, bool Sure)> also = [];
+    HashSet<uint> friends = [];
+    /// <summary>The speakers that have to be listened to, with the track for what's found there.</summary>
+    Dictionary<string, (int Track, string Name)> ears = [];
+    /// <summary>Programs Windows was seen hiding. They'll do it again.</summary>
+    readonly HashSet<string> hidden = [];
+    /// <summary>Speakers that couldn't be opened, and when to try again.</summary>
+    readonly Dictionary<string, long> later = [];
+    const int Enough = 3;
+    long calm;
 
-        // A program inside another one's family is already covered by it, unless they belong on different tracks
-        foreach (var (pid, w) in want.ToArray())
+    Source? SourceOf(SoundSession x) => home.TryGetValue(x.Pid, out var pid) ? sources.FirstOrDefault(s => s.Pid == pid && s.Speakers == null && s.Track != Mic && !s.Dead) : null;
+
+    /// <summary>
+    /// Windows keeps voice chat from everyone who listens to a program, all they get is silence. Discord often asks for
+    /// that. Its own meter does show it, though, so when that moves and nothing arrives, the speakers are listened to as
+    /// well, and everyone else on them is taken out again.
+    /// </summary>
+    void Notice(IReadOnlyCollection<SoundSession> sessions)
+    {
+        long now = Clock.Now;
+        foreach (var x in sessions)
         {
-            if (!all.TryGetValue(pid, out var me)) continue;
-            foreach (var (other, o) in want.ToArray())
+            if (!x.Playing) continue;
+            x.Last = now;
+            if (x.Peak > 0.001f) x.Loud = now;
+            if (x.Odd is < 0 or >= Enough || SourceOf(x) is not { Track: Game or Discord } s) continue;
+            if (hidden.Contains(s.Name)) x.Odd = Enough;
+            else if (now - s.Sounded < Clock.Second / 2) x.Odd = 0;
+            else if (x.Peak > 0.001f && now - s.Since > Clock.Second / 2 && ++x.Odd == Enough)
             {
-                if (other == pid || !all.IsInside(me, other)) continue;
-                want.Remove(w.Track == o.Track ? pid : other);
+                // Once in a while a stream that was opened just when the program started stays silent, and a new one works
+                Log.Write($"{s.Name} plays something on {x.DeviceName}, but all Windows hands over is silence");
+                s.Renew = !s.Renewed;
             }
         }
-        if (!settings.Discord) foreach (var (pid, w) in want.ToArray()) if (w.Track == Discord) want.Remove(pid);
+
+        foreach (var s in sources)
+        {
+            var there = sessions.Where(x => s.Speakers == null ? also.Contains((x.Pid, s.Pid, true)) : x.Device == s.Speakers);
+            if (s.Remainder != null) s.Sure = [.. there.Where(x => now - x.Loud < 2 * Clock.Second).Select(x => SourceOf(x)?.Past).OfType<Past>().Distinct()];
+            if (s.Speakers == null) continue;
+            bool loud = false;
+            foreach (var x in sessions)
+            {
+                if (x.Device != s.Speakers || !x.Playing) continue;
+                if (x.Peak > 0.0003f && x.Odd >= Enough) loud = true;
+                if (x.Peak > 0.0003f && SourceOf(x) == null) s.Strange = now;     // Windows' own beeps, or a program nobody can listen to
+            }
+            if (loud) s.Loud = now;
+            s.Trust = loud && now - s.Strange > Clock.Second / 2 && now - Math.Max(calm, s.Since) > Clock.Second;
+            if (s.Proven && !s.Told)
+            {
+                s.Told = true;
+                var names = sessions.Where(x => x.Device == s.Speakers && x.Odd >= Enough).Select(SourceOf).OfType<Source>().ToArray();
+                var name = (names.FirstOrDefault(n => n.Track == Discord) ?? names.FirstOrDefault())?.Name;
+                if (name != null && hidden.Add(name)) Log.Write($"Windows hides what {name} plays, taking it from the speakers");
+            }
+            // Some programs only listen to the speakers themselves, and that moves their meter too. Discord does both
+            if (!s.Proven && s.Nothing > 1000)
+                foreach (var x in sessions) if (x.Device == s.Speakers && x.Odd >= Enough && SourceOf(x)?.Track != Discord) x.Odd = -1;
+        }
+
+        ears = [];
+        foreach (var x in sessions)
+            if (x.Odd >= Enough && now - x.Last < 5 * Clock.Second && SourceOf(x) is { } s && (s.Track == Discord || !ears.ContainsKey(x.Device)))
+                ears[x.Device] = (s.Track, x.DeviceName);
+        if (!settings.Discord) foreach (var x in sessions) if (x.Playing && friends.Contains(x.Pid)) ears.Remove(x.Device);   // they'd be in there
+        foreach (var (id, until) in later) if (now < until) ears.Remove(id); else later.Remove(id);
+    }
+
+    void UpdatePrograms(IReadOnlyCollection<SoundSession> sessions)
+    {
+        var all = Processes.Snapshot();
+        uint me = (uint)Environment.ProcessId;
+        int TrackOf(ProcessInfo p) => p.Pid == me || Is(p.Name, Mixers) ? Nowhere : !Is(p.Name, DiscordNames) ? Game : settings.Discord ? Discord : Nowhere;
+
+        var who = sessions.Select(x => x.Pid).Where(x => x != 0 && all.TryGetValue(x, out var p) && !p.Name.Equals("explorer.exe", StringComparison.OrdinalIgnoreCase)).ToHashSet();
+        var mute = who.Where(x => !sessions.Any(y => y.Pid == x && y.Loud > 0)).ToHashSet();
+        var open = sources.Where(s => s.Pid != 0 && !s.Dead && all.TryGetValue(s.Pid, out var p) && p.Name == s.Name).Select(s => s.Pid).ToHashSet();
+        var plan = Family.Listen(all, who, mute, open, TrackOf, ears.Count > 0);
+        friends = [.. who.Where(x => Is(all[x].Name, DiscordNames))];
+        home = plan.Home; also = plan.Also;
+
+        // Those that aren't recorded only matter where they're in the way
+        var want = plan.Open;
+        foreach (var (pid, track) in want.ToArray())
+            if (track == Nowhere && !also.Any(x => x.Who == pid && want.ContainsKey(x.In)) && !sessions.Any(x => ears.ContainsKey(x.Device) && home.TryGetValue(x.Pid, out var h) && h == pid)) want.Remove(pid);
+
+        // If there are too many, whoever never played anything has to wait
+        foreach (var pid in want.Keys.OrderBy(x => mute.Contains(x)).Skip(MaxPrograms).ToArray()) want.Remove(pid);
 
         var keep = new List<Source>();
         var drop = new List<Source>();
         foreach (var s in sources)
             if (s.Track == Mic) keep.Add(s);
-            else if (!s.Dead && want.Remove(s.Pid, out _)) keep.Add(s);
+            else if (s.Speakers != null) { if (!s.Dead && ears.TryGetValue(s.Speakers, out var e)) { s.Track = e.Track; keep.Add(s); } else drop.Add(s); }
+            else if (!s.Dead && !s.Renew && want.Remove(s.Pid, out int track)) { s.Track = track; keep.Add(s); }
             else drop.Add(s);
-        foreach (var (pid, w) in want)
+        foreach (var (pid, track) in want)
         {
-            if (keep.Count >= MaxPrograms) break;
+            var name = all[pid].Name;
             try
             {
-                keep.Add(Make(Wasapi.OpenProgram(pid, true), w.Track, w.Name, pid));
-                complained.Remove(w.Name);
+                var s = Make(Wasapi.OpenProgram(pid, true), track, name, pid);
+                s.Renewed = drop.Any(x => x.Pid == pid && x.Renew);
+                keep.Add(s);
+                calm = Clock.Now;
+                complained.Remove(name);
             }
-            catch (Exception e) { if (complained.Add(w.Name)) Log.Error($"Can't listen to {w.Name}", e); }
+            catch (Exception e) { if (complained.Add(name)) Log.Error($"Can't listen to {name}", e); }
         }
-        Swap(keep, drop);
+        foreach (var (id, e) in ears)
+        {
+            if (keep.Any(s => s.Speakers == id)) continue;
+            try
+            {
+                var s = Make(Wasapi.OpenOutput(id), e.Track, $"what else is on {e.Name}", 0);
+                s.Speakers = id;
+                s.Proven = s.Told = sessions.Any(x => x.Device == id && SourceOf(x) is { } o && hidden.Contains(o.Name));
+                keep.Add(s);
+                complained.Remove(id);
+            }
+            catch (Exception x) { later[id] = Clock.Now + 5 * Clock.Second; if (complained.Add(id)) Log.Error($"Can't listen to {e.Name}", x); }
+        }
+
+        // Who is in whose sound? What the children of a program play isn't in the same place there as it is on the speakers. So what
+        // is taken out of anything is always what someone plays by themselves, and those who have nobody else in them come first.
+        var inside = keep.Where(s => s.Track != Mic).ToDictionary(s => s, s =>
+            (s.Speakers == null ? also.Where(x => x.In == s.Pid).Select(x => x.Who) : sessions.Where(x => x.Device == s.Speakers).Select(x => x.Pid))
+            .Select(x => home.TryGetValue(x, out var h) ? keep.Find(o => o.Pid == h) : null).OfType<Source>().Distinct().ToArray());
+        var depths = new Dictionary<Source, int>();
+        int Depth(Source s) => depths.TryGetValue(s, out int d) ? d : depths[s] = !inside.TryGetValue(s, out var o) || o.Length == 0 ? 0 : 1 + o.Max(Depth);
+        keep = [.. keep.OrderBy(Depth)];
+
+        Swap(keep, drop, () =>
+        {
+            foreach (var s in keep)
+            {
+                if (!inside.TryGetValue(s, out var others)) continue;
+                s.Depth = Depth(s);
+                if (others.Length > 0 || s.Speakers != null) s.Remainder ??= new(s.Past ??= new() { Wobbles = s.Speakers != null });
+                else if (s.Remainder == null && !inside.Values.Any(o => o.Contains(s))) s.Past = null;
+                // Someone who just left is still in what hasn't been worked through yet
+                var gone = s.Others.Where(o => !keep.Any(k => k.Past == o.Root) && o.TimeOf(o.End) > Win32.Now - Clock.Second);
+                s.Others = [.. others.Select(o => o.Own), .. gone];
+            }
+        });
     }
 
     string? micId;
 #if SELFTEST
     /// <summary>Tests can act as if everyone has been gone for a while.</summary>
     public static volatile bool Away;
+    /// <summary>And they only listen to programs of their own.</summary>
+    public static Func<uint, bool>? Only;
+    /// <summary>The first stream of this program stays silent.</summary>
+    public static volatile string? Deaf;
 #endif
 
     void UpdateMic()
@@ -220,8 +364,39 @@ public sealed unsafe class AudioEngine : IDisposable
     Source Make(AudioStream stream, int track, string name, uint pid)
     {
         var s = new Source { Stream = stream, Track = track, Name = name, Pid = pid };
-        s.Write = track == Mic ? (d, n, time, gap) => Voice(s, d, n, time, gap) : (d, n, time, gap) => Place(s, d, n, time, gap);
+        s.Write = track == Mic ? (d, n, time, gap) => Voice(s, d, n, time, gap) : (d, n, time, gap) => Program(s, d, n, time, gap);
+        s.Rest = (d, n, time, gap) => Left(s, d, n, time);
         return s;
+    }
+
+    /// <summary>Straight onto its track, unless something has to be taken out of it first.</summary>
+    void Program(Source s, float* data, int n, long time, bool gap)
+    {
+#if SELFTEST
+        if (s.Name == Deaf && !s.Renewed) data = null;
+#endif
+        if (data != null && !new ReadOnlySpan<float>(data, n * 2).ContainsAnyExcept(0f)) data = null;
+        if (s.Remainder == null && data != null) s.Sounded = Clock.Now;
+        s.Past?.Add(data, n, time);
+        if (s.Remainder == null && s.Track != Nowhere) Place(s, data, n, time, gap);
+    }
+
+    /// <summary>What's left after everyone who doesn't belong there was taken out.</summary>
+    void Left(Source s, float* data, int n, long time)
+    {
+        bool some = Sound.Peak(data, n * 2) > 0.0005f;
+        if (s.Speakers != null)
+        {
+            // Until it's certain that there's a voice, nothing of it is used. For someone who only listens there's never anything left
+            if (s.Trust)
+            {
+                if (!some) { s.Nothing++; s.Proof = Math.Max(0, s.Proof - 0.02f); }
+                else if (!s.Remainder!.Touched || s.Remainder.Exact) { if (++s.Proof > 30) s.Proven = true; }
+            }
+            if (!some || !s.Proven || time - Clock.Epoch > s.Loud + Clock.Second * 3 / 10) data = null;
+        }
+        else if (some) s.Sounded = Clock.Now;
+        if (s.Track != Nowhere) Place(s, data, n, time, false);
     }
 
     /// <summary>The mic can have the noise taken out before it goes anywhere.</summary>
@@ -236,10 +411,10 @@ public sealed unsafe class AudioEngine : IDisposable
         }
     }
 
-    void Swap(List<Source> keep, List<Source> drop)
+    void Swap(List<Source> keep, List<Source> drop, Action? with = null)
     {
         var before = Listening;
-        lock (gate) sources = [.. keep];
+        lock (gate) { sources = [.. keep]; with?.Invoke(); }
         foreach (var s in drop) s.Stream.Dispose();
         var after = Listening;
         if (!before.SequenceEqual(after)) Log.Write("Sound from " + (after.Length == 0 ? "nothing" : string.Join(", ", after)));
@@ -257,14 +432,22 @@ public sealed unsafe class AudioEngine : IDisposable
             timer.Wait(20 * 10_000);
             try
             {
+                long behind = Latency;
                 lock (gate)
+                {
                     foreach (var s in sources)
                     {
                         if (s.Dead) continue;
                         try { s.Stream.Read(s.Write); }
                         catch (NativeError e) { s.Dead = true; s.Cleaner?.Flush(); s.Cleaner = null; Log.Write($"Lost {s.Name} ({e.Code:X8}), reconnecting"); wake.Set(); }
                     }
-                long ready = Clock.ToSamples(Clock.Now) - Latency - (sources.Any(s => s.Cleaner != null) ? NoiseCleaner.Delay : 0);
+                    foreach (var s in sources)
+                    {
+                        s.Remainder?.Work(Win32.Now - Remainder.Hold * s.Depth, s.Others, s.Sure, s.Rest);
+                        behind = Math.Max(behind, Latency + Clock.ToSamples(Remainder.Hold) * (s.Depth - 1));
+                    }
+                }
+                long ready = Clock.ToSamples(Clock.Now) - behind - (sources.Any(s => s.Cleaner != null) ? NoiseCleaner.Delay : 0);
                 if (ready - next * Frame > Rate * 3)   // the PC slept, or froze: don't try to catch up
                 {
                     for (int i = 1; i < Tracks; i++) new Span<float>(rings[i], Ring * 2).Clear();
@@ -288,7 +471,10 @@ public sealed unsafe class AudioEngine : IDisposable
     {
         long at = time == 0 ? s.Pos : Clock.ToSamples(time - Clock.Epoch);
         double off = at - s.Pos;
-        if (!s.Started || Math.Abs(off) > Rate / 20 || (gap && Math.Abs(off) > Rate / 100)) { s.Pos = at; s.Drift = 0; s.Started = true; }
+        bool silent = data == null || !new ReadOnlySpan<float>(data, n * 2).ContainsAnyExcept(0f);   // like most programs most of the time
+        // The clock of a microphone is its own, so it's followed gently. Programs only ever are off when Windows dropped some
+        // of their sound, now and then it does so without a word. That's a hole then, and what comes after it is right where it is.
+        if (!s.Started || silent || Math.Abs(off) > (s.Track == Mic ? Rate / 20 : Rate / 200) || (gap && Math.Abs(off) > Rate / 100)) { s.Pos = at; s.Drift = 0; s.Started = true; }
         else s.Drift += (off - s.Drift) * 0.02;
 
         int count = n;
@@ -299,9 +485,7 @@ public sealed unsafe class AudioEngine : IDisposable
         }
         long pos = s.Pos;
         s.Pos += count;
-        if (data == null) return;
-
-        if (!new ReadOnlySpan<float>(data, n * 2).ContainsAnyExcept(0f)) return;   // silent, like most programs most of the time
+        if (silent) return;
 
         var stretched = stackalloc float[count == n ? 0 : count * 2];
         if (count != n)
@@ -362,8 +546,10 @@ public sealed unsafe class AudioEngine : IDisposable
                 loud = Vector256.Max(loud, Vector256.Abs(v));
                 v.Store(d2 + i);
             }
+            float peak = Max(loud);
+            Sound.Limit(d2, Frame, peak, ref limiters[t]);
             Sound.Pcm(d2, pcm, Frame * 2);
-            Levels[t] = Math.Max(Max(loud), Levels[t] * 0.85f);
+            Levels[t] = Math.Max(peak, Levels[t] * 0.85f);
             Push(t, frame, pcm);
         }
         if (Levels[Game] > 0.001f || Levels[Discord] > 0.001f || Levels[Mic] > 0.03f) Interlocked.Exchange(ref heard, Clock.Now);

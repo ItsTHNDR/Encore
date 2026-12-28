@@ -29,6 +29,7 @@ public sealed class Host : ApplicationContext
     Process? guard;
     Logo.Look look = (Logo.Look)(-1);
     int beats;
+    string file = OwnFile.Path;
     bool quitting;
 
     public static int Run(string[] args)
@@ -39,6 +40,7 @@ public sealed class Host : ApplicationContext
 #endif
         using var only = new Mutex(false, Ipc.Name("Engine"));
         if (!Ipc.Take(only, args.Contains("--again") ? 10_000 : 0)) return 0;
+        Task.Run(OwnFile.LoadAll);
         Win32.NoThrottling();
         try { using var me = Process.GetCurrentProcess(); me.PriorityClass = ProcessPriorityClass.AboveNormal; } catch (System.ComponentModel.Win32Exception) { }
         Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
@@ -57,6 +59,7 @@ public sealed class Host : ApplicationContext
         settings = AppSettings.Load();
         Theme.Apply(Themes.ByName(settings.Theme));
         bool again = args.Contains("--again");
+        launched = !again;
         Log.Write($"Encore {Updates.Current} ({Program.Card}) starts{(again ? " again" : "")}, replay {(settings.ReplayOn ? $"{settings.ReplayMinutes} min" : "off")}");
         engine = new RecordingEngine(settings);
         engine.Notify += Show;
@@ -125,6 +128,12 @@ public sealed class Host : ApplicationContext
         if (beats++ % 10 == 0 && !quitting && guard is not { HasExited: false }) { guard?.Dispose(); guard = Guard.Hire(); }
         if (beats == 20) Win32.TrimMemory();   // what starting up needed isn't needed again
         if (beats == 90 && got == null) Task.Run(Updates.CleanUp);
+        if (OwnFile.Path is var now && now != file)
+        {
+            Log.Write($"Encore's file is {now} now");
+            file = now;
+            Autostart.Set(settings.StartWithWindows);
+        }
         if (!quitting) CareForUpdates();
         Label();
     }
@@ -269,6 +278,8 @@ public sealed class Host : ApplicationContext
             case "update": On(() => { GetUpdate(true); return 0; }); break;
 #if SELFTEST
             case "crash": Gpu.Crashed = true; break;
+            case "open": On(() => { OpenWindow(); return 0; }); break;
+            case "parts": return new() { Error = string.Join(" ", AppDomain.CurrentDomain.GetAssemblies().Select(x => x.GetName().Name).Order()) };
             case "toast": On(() => { typeof(NotifyIcon).GetMethod("OnBalloonTipClicked", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.Invoke(tray, null); return 0; }); break;
             case "menu": On(() => { Label(true); menu.CreateControl(); menu.PerformLayout(); using var b = new Bitmap(menu.Width, menu.Height); menu.DrawToBitmap(b, new(0, 0, b.Width, b.Height)); b.Save(Path.Combine(Paths.Data, "menu.png")); return 0; }); break;
 #endif
@@ -281,7 +292,8 @@ public sealed class Host : ApplicationContext
     {
         var s = engine.Status();
         s.PerfOn = settings.Perf.On;
-        s.Update = new() { Version = Updates.IsNewer(newest.Version) ? newest.Version : null, Checked = newest.Checked, Problem = newest.Problem, Looking = helper != null && got == null, Got = got, Ready = ready };
+        s.File = file;
+        s.Update = new() { Version = Updates.IsNewer(newest.Version) ? newest.Version : null, Checked = newest.Checked, Problem = newest.Problem, Looking = helper != null && got == null, Got = got, Ready = ready, Waits = ready && auto && !Calm };
         return s;
     }
 
@@ -291,6 +303,12 @@ public sealed class Host : ApplicationContext
     Process? helper, installer;
     double? got;
     bool ready, reopen, asked;
+    bool launched;           // nothing was found out since Encore was opened, by hand or by Windows
+    bool wanted, auto;       // it should go in by itself, and it's doing that
+    long played = -Rest;
+    const long Rest = 30_000;
+    /// <summary>No game for a while. An update throws the replay away, and switching to another window for a second doesn't mean it's over.</summary>
+    bool Calm => Environment.TickCount64 - played >= Rest;
     string told = "";
     int misses;
     long lookAt = Environment.TickCount64 + 2000;
@@ -299,7 +317,19 @@ public sealed class Host : ApplicationContext
     void CareForUpdates()
     {
         if (settings.Updates && Environment.TickCount64 >= lookAt) Look();
+        if (wanted || auto)
+        {
+            if (AppTracker.Playing() != null) played = Environment.TickCount64;
+            if (!settings.Updates || !settings.AutoUpdate)   // switched off in the meantime
+            {
+                wanted = false;
+                if (auto && ready && installer == null) (auto, ready, got) = (false, false, null);
+            }
+            if (wanted && Calm && helper == null) GetUpdate(false, true);
+            if (auto && !Calm) return;
+        }
         if (!ready || installer != null || engine.Status() is { Recording: true } or { Saving: > 0 }) return;
+        if (auto && !asked) reopen = Ipc.WindowSeen();   // back to how it was: just the tray if that's all there was
         if (Ipc.WindowOpen()) { if (!asked) Ipc.CloseWindow(); asked = true; return; }   // it asks first if a clip isn't saved
         installer = Updates.StartInstall(reopen, _ => ui.BeginInvoke(NotInstalled));
         if (installer == null) NotInstalled();
@@ -314,7 +344,10 @@ public sealed class Host : ApplicationContext
             Done();
             if (code == 0) misses = 0;
             else lookAt = Environment.TickCount64 + (code == 1 ? Math.Min(6 * 3600_000, 60_000 << Math.Min(misses++, 10)) : 6 * 3600_000);   // the internet may be back in a minute
+            bool first = launched;
+            if (code == 0) launched = false;
             if (!Updates.IsNewer(newest.Version) || told == newest.Version) return;
+            if (first && code == 0 && settings.Updates && settings.AutoUpdate && newest.Tried != newest.Version) { told = newest.Version; wanted = true; return; }
             told = newest.Version;
             if (!settings.Popups) return;
 #if SELFTEST
@@ -325,11 +358,11 @@ public sealed class Host : ApplicationContext
         if (helper == null) lookAt = Environment.TickCount64 + 3600_000;
     }
 
-    void GetUpdate(bool fromWindow)
+    void GetUpdate(bool fromWindow, bool byItself = false)
     {
         if (got != null || !Updates.IsNewer(newest.Version)) return;
-        if (helper != null) { ui.BeginInvoke(async () => { await Task.Delay(500); GetUpdate(fromWindow); }); return; }   // still looking
-        (got, reopen, asked) = (0, fromWindow, false);
+        if (helper != null) { ui.BeginInvoke(async () => { await Task.Delay(500); GetUpdate(fromWindow, byItself); }); return; }   // still looking
+        (got, reopen, asked, wanted, auto) = (0, fromWindow, false, false, byItself);
         if (!fromWindow) Show(new(NoticeKind.Updating, $"Getting Encore {newest.Version}", "It restarts by itself when it's here"));
         helper = Updates.Start("--get", d => ui.BeginInvoke(() => { if (helper != null) got = d; }), code => ui.BeginInvoke(() =>
         {
@@ -345,7 +378,7 @@ public sealed class Host : ApplicationContext
     void NotInstalled()
     {
         installer?.Dispose(); installer = null;
-        (got, ready) = (null, false);
+        (got, ready, auto) = (null, false, false);
         newest = Updates.Load();
         if (!reopen) Show(new(NoticeKind.Problem, "The update didn't work", newest.Problem ?? "Encore just goes on as it was"));
     }
@@ -356,7 +389,7 @@ public sealed class Host : ApplicationContext
         {
             AllowSetForegroundWindow(-1);   // clicking the tray made us the active program, pass that on
             if (Ipc.ShowWindow()) return;
-            Process.Start(new ProcessStartInfo(Environment.ProcessPath!, ["--ui"]) { UseShellExecute = false })?.Dispose();
+            Process.Start(new ProcessStartInfo(OwnFile.Path, ["--ui"]) { UseShellExecute = false })?.Dispose();
         }
         catch (Exception e) { Log.Error("Opening the window", e); }
     }

@@ -145,7 +145,7 @@ sealed partial class SettingsPage : Canvas
             Test(g, s);
         }
         else Listening = false;
-        Switch(g, "discord", "Discord on its own track", "So you can turn your friends down or off in a clip later", s.Discord, (a, v) => a.Discord = v);
+        Switch(g, "discord", "Record Discord", "Your friends get a track of their own, so you can turn them down or off in a clip later", s.Discord, (a, v) => a.Discord = v);
         y += S(28);
 
         Section(g, "Keyboard and mouse", 0, S(RowHeight) * (s.Overlay ? 2 : 1));
@@ -179,12 +179,13 @@ sealed partial class SettingsPage : Canvas
         }
         y += S(28);
 
-        Section(g, "Encore", 0, S(RowHeight) * 6);
+        Section(g, "Encore", 0, S(RowHeight) * (s.Updates ? 7 : 6));
         Switch(g, "startup", "Start with Windows", blocked && s.StartWithWindows ? "Turned off in Task Manager under \"Startup apps\", which wins over this" : "So Instant Replay is always there without thinking about it", s.StartWithWindows, (a, v) => a.StartWithWindows = v, blocked && s.StartWithWindows ? Theme.Warning : null);
         Switch(g, "popups", "Popups", "The little card at the top right. It's never in your clips", s.Popups, (a, v) => a.Popups = v);
         Switch(g, "sounds", "Sounds", "A quiet blip when something is saved", s.Sounds, (a, v) => a.Sounds = v);
         Switch(g, "cursor", "Show the mouse pointer in clips", "Games that hide it stay hidden", s.Cursor, (a, v) => a.Cursor = v);
         Updating(g, s);
+        if (s.Updates) Switch(g, "auto-update", "Auto Update", "Puts a new version in by itself when Encore starts, then restarts", s.AutoUpdate, (a, v) => a.AutoUpdate = v);
         var sr = Row(g, "Look", s.Theme, S(36) * Themes.All.Length);
         for (int i = 0; i < Themes.All.Length; i++)
         {
@@ -262,6 +263,7 @@ sealed partial class SettingsPage : Canvas
     string AboutUpdates()
     {
         if (!window.Link.Alive || window.Link.Status.Update is not { } u) return "Looks on GitHub when Encore starts, and once a day";
+        if (u.Waits) return $"Encore {u.Version} is here and goes in when you're done playing";
         if (u.Ready) return $"Encore {u.Version} is here and goes in when nothing is being recorded";
         if (u.Got is { } got) return $"Getting Encore {u.Version}, {got:0%}";
         if (u.Looking) return "Looking...";

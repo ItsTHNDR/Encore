@@ -16,7 +16,7 @@
     <AssemblyTitle Condition="'$(Card)' == 'AMD'">Encore (AMD)</AssemblyTitle>
     <DefineConstants Condition="'$(Card)' == 'AMD'">$(DefineConstants);AMD</DefineConstants>
     <RootNamespace>Encore</RootNamespace>
-    <Version>0.1.4</Version>
+    <Version>0.1.5</Version>
     <Product>Encore</Product>
     <Description>Encore</Description>
     <!-- No designer: controls are built in code, so designer serialization hints don't apply -->

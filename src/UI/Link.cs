@@ -103,7 +103,7 @@ public sealed class Link : IDisposable
     /// <summary>Starts Encore if it isn't running.</summary>
     public static void StartEngine()
     {
-        try { Process.Start(new ProcessStartInfo(Environment.ProcessPath!, ["--engine"]) { UseShellExecute = false })?.Dispose(); }
+        try { Process.Start(new ProcessStartInfo(App.OwnFile.Path, ["--engine"]) { UseShellExecute = false })?.Dispose(); }
         catch (Exception e) { Log.Error("Starting Encore", e); }
     }
 

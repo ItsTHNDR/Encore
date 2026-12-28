@@ -44,13 +44,6 @@ public static unsafe class Processes
     public static ProcessInfo? ParentOf(this Dictionary<uint, ProcessInfo> all, ProcessInfo p) =>
         p.Parent != 0 && all.TryGetValue(p.Parent, out var q) && q.Pid != p.Pid && q.Created <= p.Created ? q : null;
 
-    /// <summary>Goes up as long as the parent is the same program: the main process of a browser, Discord and so on.</summary>
-    public static ProcessInfo RootOf(this Dictionary<uint, ProcessInfo> all, ProcessInfo p)
-    {
-        for (int i = 0; i < 64 && all.ParentOf(p) is { } q && q.Name.Equals(p.Name, StringComparison.OrdinalIgnoreCase); i++) p = q;
-        return p;
-    }
-
     public static bool IsInside(this Dictionary<uint, ProcessInfo> all, ProcessInfo p, uint tree)
     {
         for (int i = 0; i < 64; i++)

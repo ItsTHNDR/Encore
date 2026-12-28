@@ -45,6 +45,8 @@ public sealed class EngineStatus
     /// <summary>Goes up with every file that's saved, so the window knows there's something new.</summary>
     public int Saved { get; set; }
     public App.UpdateStatus? Update { get; set; }
+    /// <summary>Where Encore's exe is.</summary>
+    public string? File { get; set; }
 }
 
 public sealed class RecordingStatus
@@ -506,17 +508,27 @@ public sealed class RecordingEngine : IDisposable
 
     void Start(bool main, bool side)
     {
-        lock (gate)
+        Session? s = null;
+        try
         {
-            main &= Of(true) == null; side &= Of(false) == null;
-            if (!main && !side) return;
-            if (!main && !SecondMonitor) { NoSecondMonitor(); return; }
-            foreach (var root in new[] { settings.Root(ClipKind.Recording) })
-                if (RecordingFile.Free(root) is { } free && free < RecordingFile.MinimumFree) { Tell(new(NoticeKind.Problem, "Drive almost full", "Free up some space to record")); return; }
-            var s = new Session(main, side);
-            sessions = [.. sessions, s];
-            Arrange();
-            foreach (var c in channels.Where(s.Has)) { c.WantFile = true; c.Pipeline?.RequestKey(); }
+            lock (gate)
+            {
+                main &= Of(true) == null; side &= Of(false) == null;
+                if (!main && !side) return;
+                if (!main && !SecondMonitor) { NoSecondMonitor(); return; }
+                if (RecordingFile.Free(settings.Root(ClipKind.Recording)) is { } free && free < RecordingFile.MinimumFree) { Tell(new(NoticeKind.Problem, "Drive almost full", "Free up some space to record")); return; }
+                s = new Session(main, side);
+                sessions = [.. sessions, s];
+                Arrange();
+                foreach (var c in channels.Where(s.Has)) { c.WantFile = true; c.Pipeline?.RequestKey(); }
+            }
+        }
+        catch (Exception e)   // never without a word: a key that does nothing looks just like one that worked
+        {
+            Log.Error("Starting a recording", e);
+            lock (gate) sessions = [.. sessions.Where(x => x != s)];
+            Tell(new(NoticeKind.Problem, "Couldn't start recording", Explain(e)));
+            return;
         }
         Tell(new(NoticeKind.RecordingStarted, main ? "Recording" : "Recording the second monitor"));
     }

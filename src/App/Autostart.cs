@@ -10,11 +10,14 @@ public static class Autostart
 
     public static void Set(bool on)
     {
+        var want = $"\"{OwnFile.Path}\" --startup";
+#if SELFTEST
+        if (Paths.Scratch) Log.Write($"Start with Windows: {(on ? want : "no")}");
+#endif
         if (Paths.Scratch) return;   // a test copy
         try
         {
             using var k = Registry.CurrentUser.CreateSubKey(Run);
-            var want = $"\"{Environment.ProcessPath}\" --startup";
             if (!on) { if (k.GetValue(Entry) != null) k.DeleteValue(Entry, false); }
             else if (k.GetValue(Entry) as string != want) k.SetValue(Entry, want);
         }

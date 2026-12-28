@@ -47,8 +47,9 @@ Change any of them in **Keybinds**, mouse buttons work too.
 - **Performance overlay**: FPS, 1% low, temperatures, VRAM and more in a corner of your game while you play. Settings has what it shows, where, vertical or horizontal, the size, the colors and the background. It stays out of your clips unless you turn on "Show performance overlay in clips".
 - **Keyboard and mouse overlay**: shows what you press in clips of games. Turn it on in Settings. In the editor you can move it or take it off.
 - **Mic**: Settings has noise suppression, and a mic test to hear the difference.
+- **Discord** gets a track of its own. Windows can hide voice chat from programs that record, then Encore takes it from what your headset or speakers play. There's nothing to set up.
 - **Other monitors** can be recorded too, each in its own file with its own settings and the same sound. One key saves them all, or give each its own. `Alt+F11` needs "Record my other monitors too" on, `Alt+F8` always works.
-- **Updates**: Encore tells you when a new version is out. One click and it's in, always the one for the graphics card you picked.
+- **Updates**: Encore tells you when a new version is out. One click and it's in, always the one for the graphics card you picked. Or turn on "Auto Update" in Settings, then it updates by itself when it starts.
 
 Needs Windows 11 and an NVIDIA or AMD graphics card.
 

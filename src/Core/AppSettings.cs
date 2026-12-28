@@ -97,6 +97,8 @@ public sealed class AppSettings
     public bool Sounds { get; set; } = true;
     /// <summary>Look for a newer Encore at the start and once a day.</summary>
     public bool Updates { get; set; } = true;
+    /// <summary>What's found at the start goes in without asking.</summary>
+    public bool AutoUpdate { get; set; }
     public string Theme { get; set; } = "Encore";
     /// <summary>Read the note that the AMD version is new.</summary>
     public bool AmdNoted { get; set; }
